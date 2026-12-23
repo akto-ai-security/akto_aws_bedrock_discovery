@@ -16,6 +16,15 @@ const { bedrockAgentCoreControlClient, iamClient, AWS_REGION, AWS_ACCOUNT_ID } =
 const { getRoleSecurityProfile } = require('./iamPermissions');
 const { listAllPages, listAllHarnesses, getHarnessMetadata } = require('./traceDiscovery');
 
+function mcpHostname(endpoint) {
+    try {
+        const url = new URL(endpoint);
+        return ['https:', 'http:'].includes(url.protocol) ? url.hostname : '';
+    } catch {
+        return '';
+    }
+}
+
 const gatewayDetailCache = {};
 const gatewayTargetsCache = {};
 
@@ -61,17 +70,26 @@ async function getGatewayDetail(gatewayId, { useCache = true } = {}) {
 }
 
 /** The backend MCP servers/tools a gateway fronts. Best-effort; [] on failure. */
-async function listGatewayTargets(gatewayId) {
+async function listGatewayTargets(gatewayId, { useCache = true, onError } = {}) {
     if (!gatewayId) return [];
-    if (gatewayTargetsCache[gatewayId]) return gatewayTargetsCache[gatewayId];
+    if (useCache && gatewayTargetsCache[gatewayId]) return gatewayTargetsCache[gatewayId];
     try {
         const targets = await listAllPages(
-            (nextToken) => bedrockAgentCoreControlClient.send(new ListGatewayTargetsCommand({ gatewayIdentifier: gatewayId, nextToken })),
+            async (nextToken) => {
+                try {
+                    return await bedrockAgentCoreControlClient.send(new ListGatewayTargetsCommand({ gatewayIdentifier: gatewayId, nextToken }));
+                } catch (error) {
+                    if (!onError) throw error;
+                    onError(error);
+                    return {};
+                }
+            },
             (response) => response.items
         );
-        gatewayTargetsCache[gatewayId] = targets;
+        if (useCache) gatewayTargetsCache[gatewayId] = targets;
         return targets;
     } catch (error) {
+        if (onError) onError(error);
         console.error(`⚠️ ListGatewayTargets failed for ${gatewayId}: ${error.message}`);
         return [];
     }
@@ -238,7 +256,7 @@ async function buildGatewayProfile(gateway, { harnessMap = {} } = {}) {
             id: target.targetId,
             status: detail?.status || target.status || '',
             kind,
-            endpoint: config?.openApiSchema?.s3?.uri || config?.mcpServer?.endpoint || config?.lambda?.arn || '',
+            endpoint: config?.openApiSchema?.s3?.uri || mcpHostname(config?.mcpServer?.endpoint) || config?.lambda?.lambdaArn || '',
             credentialProvider: (detail?.credentialProviderConfigurations || [])
                 .map((c) => c.credentialProviderType).filter(Boolean).join(',')
         });
@@ -307,7 +325,7 @@ async function buildGatewayProfile(gateway, { harnessMap = {} } = {}) {
 }
 
 module.exports = {
-    listAllGateways, getGatewayDetail, listGatewayTargets, buildHarnessGatewayMap,
+    mcpHostname, listAllGateways, getGatewayDetail, listGatewayTargets, buildHarnessGatewayMap,
     summarizeGateway, readAttachedInterceptors, extractGatewayIdFromArn,
     getGatewayTags, getGatewayTargetDetail, getGatewayRolePolicies,
     buildGatewayProfile, gatewayHostFromUrl

@@ -56,7 +56,8 @@ publish() {
     local dest="s3://$BUCKET_BASE-$region/$PREFIX/$version"
     echo "📤 $region -> $dest/"
     aws s3 cp "$REPO_ROOT/$ZIP_NAME" "$dest/$ZIP_NAME" --region "$region"
-    aws s3 cp "$TEMPLATE" "$dest/client-aws-cf-template.yaml" --region "$region"
+    sed "/^  LambdaCodeVersion:/,/^    AllowedPattern:/s/^    Default: .*/    Default: '$version'/" "$TEMPLATE" |
+      aws s3 cp - "$dest/client-aws-cf-template.yaml" --content-type application/yaml --region "$region"
   done
 
   echo ""

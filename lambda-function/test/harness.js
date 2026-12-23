@@ -54,7 +54,7 @@ function load(state, env = {}) {
         BEDROCK_AWS_REGION: 'us-east-1', AWS_ACCOUNT_ID: '1',
         // Cleared every load: process.env persists, so a value tuned by one scenario
         // would silently leak into the next.
-        SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
+        ENABLE_NHI_DISCOVERY: '', SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
         SCHEDULE_INTERVAL_MS: '', INGEST_SERVICE_AGENT_TRAFFIC: '',
         LOOKBACK_DAYS: '', MAX_CATCHUP_DAYS: '', SEND_CONCURRENCY: '', FILE_CONCURRENCY: '',
         DEPLOYMENT_MODE: '', BEDROCK_LOGGING_MODE: '', BEDROCK_BUCKET_BASE_NAME: '', ...env
@@ -74,6 +74,14 @@ function load(state, env = {}) {
             return response;
         }
         if (String(command.input.Key).endsWith('run-lock.json')) return runLock(state, type, command.input);
+        if (String(command.input.Key).includes('/nhi/')) {
+            if (type === 'PutObjectCommand') {
+                state.nhiMarker = command.input.Body;
+                return {};
+            }
+            if (!state.nhiMarker) throw awsError('NoSuchKey');
+            return { Body: { transformToString: async () => state.nhiMarker } };
+        }
         if (type === 'PutObjectCommand') {
             if (String(command.input.Key).includes('agentcore-tracing')) state.traceManifest = command.input.Body;
             else state.manifest = command.input.Body;

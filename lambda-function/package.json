@@ -26,6 +26,7 @@
     "@aws-sdk/client-iam": "^3.682.0",
     "@aws-sdk/client-lambda": "^3.1071.0",
     "@aws-sdk/client-s3": "^3.682.0",
+    "@aws-sdk/client-secrets-manager": "3.1071.0",
     "@aws-sdk/util-arn-parser": "^3.682.0"
   },
   "engines": {

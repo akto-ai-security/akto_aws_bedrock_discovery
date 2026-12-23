@@ -41,7 +41,7 @@ Parameters:
       latest version. Gateway interception requires v4.1 or later. After the
       stack is created the updater keeps this current on its own, so this value
       only decides which build the account STARTS on.
-    Default: 'v4.6'
+    Default: 'v4.7'
     AllowedPattern: '^v[0-9]+\.[0-9]+$'
     ConstraintDescription: 'Must be in format: v1.0, v1.1, v2.0, etc.'
 
@@ -57,7 +57,14 @@ Parameters:
     Default: 'true'
     AllowedValues: ['true', 'false']
 
+  EnableNhiDiscovery:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Collect IAM and credential reference metadata for discovered agents and their linked gateways.
+
 Conditions:
+  NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
   InterceptionEnabled: !Equals [!Ref EnableGatewayInterception, 'true']
@@ -86,6 +93,30 @@ Resources:
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
       Policies:
+        - !If
+          - NhiEnabled
+          - PolicyName: AktoNhiMetadata
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - bedrock-agentcore:GetGateway
+                    - bedrock-agentcore:ListGatewayTargets
+                    - bedrock-agentcore:GetGatewayTarget
+                  Resource: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
+                - Effect: Allow
+                  Action:
+                    - bedrock-agentcore:GetApiKeyCredentialProvider
+                    - bedrock-agentcore:GetOauth2CredentialProvider
+                  Resource:
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/*'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
+                - Effect: Allow
+                  Action: secretsmanager:DescribeSecret
+                  Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
+          - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
           PolicyDocument:
             Version: '2012-10-17'
@@ -173,6 +204,7 @@ Resources:
         Variables:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
+          ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix
           MARKERS_BUCKET_NAME: !Ref MarkersBucketName

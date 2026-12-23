@@ -185,7 +185,7 @@ async function addExecutionRoleAndPermissions(tags, executionRoleArn, prefix) {
 async function summarizeHarnessGateways(gatewayArns) {
     if (!gatewayArns.length) return {};
     // eslint-disable-next-line global-require
-    const { getGatewayDetail, listGatewayTargets, getGatewayTargetDetail, readAttachedInterceptors, extractGatewayIdFromArn } = require('./gatewayDiscovery');
+    const { mcpHostname, getGatewayDetail, listGatewayTargets, getGatewayTargetDetail, readAttachedInterceptors, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 
     const ids = [];
     const urls = [];
@@ -219,14 +219,14 @@ async function summarizeHarnessGateways(gatewayArns) {
             for (const target of await listGatewayTargets(gatewayId)) {
                 const detail = await getGatewayTargetDetail(gatewayId, target.targetId);
                 const mcp = detail?.targetConfiguration?.mcp || {};
-                const endpoint = mcp?.mcpServer?.endpoint || mcp?.lambda?.arn || mcp?.openApiSchema?.s3?.uri || '';
+                const endpoint = mcpHostname(mcp?.mcpServer?.endpoint) || mcp?.lambda?.lambdaArn || mcp?.openApiSchema?.s3?.uri || '';
                 const name = detail?.name || target.name || target.targetId;
                 if (endpoint) endpoints.push(`${name}=${endpoint}`);
                 // An empty credential-provider list means the gateway reaches this
                 // backend unauthenticated — worth stating outright, not by omission.
                 const providers = (detail?.credentialProviderConfigurations || [])
                     .map((c) => c.credentialProviderType).filter(Boolean).join('|');
-                targetAuth.push(`${name}=${providers || 'none'}`);
+                targetAuth.push(`${name}=${providers || (detail ? 'none' : 'unknown')}`);
             }
         } catch (error) {
             console.error(`⚠️ Gateway summary failed for ${gatewayArn}: ${error.message}`);
@@ -428,13 +428,14 @@ function buildHarnessNameToResourceMap(discoveredAgents) {
  * and returns metadata-only messages for them. Bails early on low time budget —
  * anything not yet discovered is picked up on the next invocation.
  */
-async function discoverNewResources(discoveredAgents, timeLeft) {
+async function discoverNewResources(discoveredAgents, timeLeft, inventory) {
     const messages = [];
 
     const harnesses = await listAllHarnesses();
     for (const harness of harnesses) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining harness discovery'); return messages; }
         const key = `harness-${harness.harnessId}`;
+        inventory?.set(key, { type: 'HARNESS', id: harness.harnessId, name: harness.harnessName });
         if (discoveredAgents[key]) continue;
         try {
             const metadata = await getHarnessMetadata(harness.harnessId);
@@ -457,13 +458,13 @@ async function discoverNewResources(discoveredAgents, timeLeft) {
     for (const runtime of runtimes) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining runtime discovery'); return messages; }
         const key = `runtime-${runtime.agentRuntimeId}`;
-        if (discoveredAgents[key]) continue;
-
         // A Harness's auto-provisioned runtime (named "harness_<harnessName>") is already
         // represented by that Harness's own discovery entry — skip it here.
         const harnessNameMatch = runtime.agentRuntimeName?.match(/^harness_(.+)$/);
         if (harnessNameMatch && Object.values(discoveredAgents).some((e) => e.resourceType === 'HARNESS' && e.resourceName === harnessNameMatch[1])) continue;
 
+        inventory?.set(key, { type: 'RUNTIME', id: runtime.agentRuntimeId, name: runtime.agentRuntimeName });
+        if (discoveredAgents[key]) continue;
         try {
             const metadata = await getAgentRuntimeMetadata(runtime.agentRuntimeId);
             if (!metadata) continue;
@@ -489,5 +490,5 @@ module.exports = {
     initializeHarnessCache, discoverNewResources, createStandardMessage,
     getHarnessName, getHarnessId, backfillExecutionRoleArns, buildRoleNameToResourceMap, buildHarnessNameToResourceMap,
     // Reused by gatewayDiscovery.js to map harnesses to the gateways they call.
-    listAllPages, listAllHarnesses, getHarnessMetadata
+    listAllPages, listAllHarnesses, getHarnessMetadata, getAgentRuntimeMetadata
 };

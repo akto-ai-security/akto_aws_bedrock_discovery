@@ -10,6 +10,7 @@
  *     traceManifest.js) — a Harness/Runtime never appears in the S3 pipeline.
  */
 const config = require('./config');
+const { refreshNhi } = require('./nhiDiscovery');
 const { getManifest, updateManifest } = require('./manifest');
 const { openLogFileCursor, processLogFile, resetLogStats, getLogStats } = require('./s3Logs');
 const { discoverAllNewAgents, rebuildRoleMapFromDiscoveredAgents, resetRunLogState, getIdentityStats } = require('./discovery');
@@ -152,7 +153,7 @@ async function buildTraceMessagesForLogGroup(events, logGroup, roleNameToResourc
 }
 
 /** Bedrock Agent Classic: S3 model-invocation logs → AKTO. */
-async function runS3Pipeline(timeLeft, sendTimeLeft) {
+async function runS3Pipeline(timeLeft, sendTimeLeft, inventory) {
     resetLogStats();
     resetRunLogState();
     const manifest = await getManifest();
@@ -174,7 +175,7 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
     await rebuildRoleMapFromDiscoveredAgents(discoveredAgents, timeLeft);
 
     console.log('📋 Discovering agents...');
-    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft);
+    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft, inventory);
     console.log(`✅ Discovery: ${discoveryMessages.length} new resource(s) found`);
 
     if (discoveryMessages.length > 0) {
@@ -269,7 +270,7 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
 const s3HasBacklog = (result) => result.filesDeferred > 0 || result.moreToList;
 
 /** AgentCore Harness/Runtime: CloudWatch traces → AKTO. Own manifest, own discovery, own time-budget checks. */
-async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
+async function runAgentCorePipeline(timeLeft, sendTimeLeft, inventory) {
     if (!traceHarnessInitialized) {
         await initializeTraceHarnessCache();
         traceHarnessInitialized = true;
@@ -281,7 +282,7 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
     let totalSent = 0;
 
     console.log('📋 Discovering AgentCore harnesses/runtimes...');
-    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft);
+    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft, inventory);
     console.log(`✅ AgentCore discovery: ${discoveryMessages.length} new resource(s) found`);
     if (discoveryMessages.length > 0) {
         totalSent += await flushTrace(discoveryMessages, discoveredAgents, logGroupCheckpoints, sendTimeLeft);
@@ -419,7 +420,8 @@ exports.handler = async (event, context) => {
         console.log(`  └─ run budget          ${(config.RUN_BUDGET_MS / 1000).toFixed(0)}s of work (schedule is ${(config.SCHEDULE_INTERVAL_MS / 60000).toFixed(0)}min; finishing inside it keeps runs from overlapping)`);
         console.log(`  └─ budget split        S3 holds up to ${(config.S3_BUDGET_MS / 1000).toFixed(0)}s (${Math.round(config.S3_BUDGET_SHARE * 100)}%), AgentCore gets the rest plus anything S3 leaves`);
 
-        const bedrockAgentClassic = await timed('Bedrock Agent Classic pipeline', () => runS3Pipeline(sliceTimeLeft(config.S3_BUDGET_MS), sendTimeLeft));
+        const inventory = config.ENABLE_NHI_DISCOVERY ? new Map() : undefined;
+        const bedrockAgentClassic = await timed('Bedrock Agent Classic pipeline', () => runS3Pipeline(sliceTimeLeft(config.S3_BUDGET_MS), sendTimeLeft, inventory));
         logMemory('after S3 pipeline');
 
         // Whatever S3 didn't use rolls over rather than being forfeited, so a run with
@@ -427,7 +429,7 @@ exports.handler = async (event, context) => {
         const handoverAt = Date.now() - startedAt;
         console.log(`🔀 S3 handed over after ${(handoverAt / 1000).toFixed(0)}s of its ${(config.S3_BUDGET_MS / 1000).toFixed(0)}s share — AgentCore now has ${(Math.max(0, config.RUN_BUDGET_MS - handoverAt) / 1000).toFixed(0)}s`);
 
-        const agentCore = await timed('AgentCore pipeline', () => runAgentCorePipeline(timeLeft, sendTimeLeft));
+        const agentCore = await timed('AgentCore pipeline', () => runAgentCorePipeline(timeLeft, sendTimeLeft, inventory));
         logMemory('after AgentCore pipeline');
 
         /*
@@ -460,12 +462,22 @@ exports.handler = async (event, context) => {
             bedrockAgentClassic.secondPass = { filesDone: s3SecondPass.filesDone, totalSent: s3SecondPass.totalSent };
             console.log(`♻️ Second pass added ${s3SecondPass.filesDone} file(s) and ${s3SecondPass.totalSent} message(s) — ${bedrockAgentClassic.filesDeferred} still deferred`);
         }
+        let nhi;
+        if (inventory) {
+            try {
+                nhi = await refreshNhi(inventory, timeLeft, sendTimeLeft);
+            } catch (error) {
+                nhi = { error: error.name };
+                console.warn('NHI refresh deferred', error.name);
+            }
+        }
         logMemory('end');
 
         // One structured line per run, so CloudWatch Insights can chart throughput
         // and spot deferrals without parsing prose:
         //   fields @timestamp, @message | filter @message like /RUN SUMMARY/
         const summary = {
+            ...(nhi && { nhi }),
             codeVersion: config.CODE_VERSION,
             durationMs: Date.now() - startedAt,
             runBudgetMs: config.RUN_BUDGET_MS,
@@ -483,7 +495,7 @@ exports.handler = async (event, context) => {
                     ? 'lambda-timeout'
                     : (s3HasBacklog(bedrockAgentClassic) || agentCore.groupsDeferred > 0) ? 'deferred-work-remaining' : 'work-complete',
             lambdaTimeLeftMs: lambdaTimeLeft(),
-            messagesSent: bedrockAgentClassic.totalSent + agentCore.totalSent,
+            messagesSent: bedrockAgentClassic.totalSent + agentCore.totalSent + (nhi?.sent || 0),
             s3: bedrockAgentClassic,
             agentCore
         };

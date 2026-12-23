@@ -241,13 +241,14 @@ function buildServiceAgentDiscoveryMessage(resource, logEntry) {
  * running low — anything not yet discovered stays absent from `discoveredAgents`,
  * so it's picked up automatically on the next invocation.
  */
-async function discoverAllNewAgents(discoveredAgents, timeLeft) {
+async function discoverAllNewAgents(discoveredAgents, timeLeft, inventory) {
     const messages = [];
 
     const agents = await listAllAgents();
     for (const agent of agents) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining agent discovery'); return messages; }
         const key = `agent-${agent.agentId}`;
+        inventory?.set(key, { type: 'AGENT', id: agent.agentId, name: agent.agentName });
         if (discoveredAgents[key]) continue;
         try {
             const metadata = await getAgentMetadata(agent.agentId);
@@ -492,6 +493,6 @@ function resetRunLogState() {
 function getIdentityStats() { return { ...identityStats }; }
 
 module.exports = {
-    resetRunLogState, getIdentityStats, rebuildRoleMapFromDiscoveredAgents, discoverAllNewAgents, createStandardMessage,
+    getAgentMetadata, getBedrockAgentTags, resetRunLogState, getIdentityStats, rebuildRoleMapFromDiscoveredAgents, discoverAllNewAgents, createStandardMessage,
     fetchAgentName, findResourceByArn, parsePrincipal, buildServiceAgentDiscoveryMessage
 };
