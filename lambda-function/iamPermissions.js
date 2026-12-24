@@ -106,12 +106,22 @@ function joinCapped(values, maxChars) {
 }
 
 /** Folds one policy document's statements into the accumulating profile. */
-function absorbStatements(document, acc) {
+function absorbStatements(document, acc, policy) {
     for (const statement of toArray(document?.Statement)) {
         acc.statementCount += 1;
-        const actions = [...toArray(statement.Action), ...toArray(statement.NotAction)]
+        const actions = (acc.nhiStatements ? toArray(statement.Action) : [...toArray(statement.Action), ...toArray(statement.NotAction)])
             .filter((a) => typeof a === 'string');
         const resources = toArray(statement.Resource).filter((r) => typeof r === 'string');
+        if (acc.nhiStatements && (statement.NotAction || actions.length > 40 || resources.length > 40)) acc.truncated = true;
+        if (acc.nhiStatements && actions.some(a => /^(secretsmanager:|sts:|ssm:|bedrock-agentcore:|\*$)/i.test(a))) {
+            if (acc.nhiStatements.length < 50) {
+                acc.nhiStatements.push({
+                    policy, effect: statement.Effect, actions: actions.slice(0, 40), resources: resources.slice(0, 40),
+                    conditionKeys: Object.values(statement.Condition || {}).flatMap(c => Object.keys(c || {})),
+                    excludesResources: Boolean(statement.NotResource)
+                });
+            } else acc.truncated = true;
+        }
         for (const resource of resources) acc.resources.add(resource);
         const isDeny = statement.Effect === 'Deny';
         const resourceIsWildcard = resources.some((r) => r === '*');
@@ -162,6 +172,17 @@ function readTrustPolicy(document, acc, accountId) {
  * role for the life of the invocation — a busy account resolves the same few
  * roles on every message, and IAM is rate-limited.
  */
+async function roleItems(Command, roleName, field) {
+    let Marker;
+    const items = [];
+    do {
+        const page = await iamClient.send(new Command({ RoleName: roleName, Marker }));
+        items.push(...(page[field] || []));
+        Marker = page.IsTruncated ? page.Marker : undefined;
+    } while (Marker);
+    return items;
+}
+
 async function getRoleSecurityProfile(executionRoleArn, prefix) {
     if (!executionRoleArn) return {};
     const roleName = executionRoleArn.split('/').pop();
@@ -179,6 +200,8 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
         trustPrincipals: new Set(), trustConditions: new Set(), trustExternalAccounts: new Set(),
         isAdmin: false, trustWildcard: false, statementCount: 0
     };
+    if (prefix === 'iam') acc.nhiStatements = [];
+    const policyReadErrors = new Set();
     const policyVersions = [];
     const policyTypes = [];
     let rolePath = '';
@@ -196,13 +219,14 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
         lastUsed = role.RoleLastUsed?.LastUsedDate ? new Date(role.RoleLastUsed.LastUsedDate).toISOString() : '';
         rolePath = role.Path || '';
     } catch (error) {
+        policyReadErrors.add(error.name);
         console.error(`⚠️ GetRole failed for ${roleName}: ${error.message}`);
     }
 
     // Attached (managed) policies — names were already reported before this
     // module existed; the documents behind them are what is new.
     try {
-        const attached = (await iamClient.send(new ListAttachedRolePoliciesCommand({ RoleName: roleName }))).AttachedPolicies || [];
+        const attached = await roleItems(ListAttachedRolePoliciesCommand, roleName, 'AttachedPolicies');
         for (const policy of attached) {
             attachedNames.push(policy.PolicyName);
             attachedArns.push(policy.PolicyArn);
@@ -215,34 +239,41 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
                 policyTypes.push(`${policy.PolicyName}:${String(policy.PolicyArn).startsWith('arn:aws:iam::aws:policy/') ? 'aws-managed' : 'customer-managed'}`);
                 if (!versionId) continue;
                 const version = await iamClient.send(new GetPolicyVersionCommand({ PolicyArn: policy.PolicyArn, VersionId: versionId }));
-                absorbStatements(parsePolicyDocument(version.PolicyVersion?.Document), acc);
+                absorbStatements(parsePolicyDocument(version.PolicyVersion?.Document), acc, policy.PolicyArn);
             } catch (error) {
+                policyReadErrors.add(error.name);
                 console.error(`⚠️ Policy document read failed for ${policy.PolicyArn}: ${error.message}`);
             }
         }
     } catch (error) {
+        policyReadErrors.add(error.name);
         console.error(`⚠️ ListAttachedRolePolicies failed for ${roleName}: ${error.message}`);
     }
 
     // Inline policies are invisible to ListAttachedRolePolicies, so a role that
     // keeps its real grants inline looked unprivileged until this call existed.
     try {
-        const names = (await iamClient.send(new ListRolePoliciesCommand({ RoleName: roleName }))).PolicyNames || [];
+        const names = await roleItems(ListRolePoliciesCommand, roleName, 'PolicyNames');
         for (const name of names) {
             inlineNames.push(name);
             try {
                 const inline = await iamClient.send(new GetRolePolicyCommand({ RoleName: roleName, PolicyName: name }));
-                absorbStatements(parsePolicyDocument(inline.PolicyDocument), acc);
+                absorbStatements(parsePolicyDocument(inline.PolicyDocument), acc, name);
             } catch (error) {
+                policyReadErrors.add(error.name);
                 console.error(`⚠️ GetRolePolicy failed for ${roleName}/${name}: ${error.message}`);
             }
         }
     } catch (error) {
+        policyReadErrors.add(error.name);
         console.error(`⚠️ ListRolePolicies failed for ${roleName}: ${error.message}`);
     }
 
     const tags = {
-        // Folded in so ListAttachedRolePolicies runs once per role, not twice.
+        ...(prefix === 'iam' ? {
+            managedPolicyArns: attachedArns, inlinePolicyNames: inlineNames, identityStatements: acc.nhiStatements,
+            statementsTruncated: Boolean(acc.truncated), policyReadErrors: [...policyReadErrors]
+        } : {}),
         [`${prefix}-role-policies`]: joinCapped(attachedNames, MAX_FIELD_CHARS),
         [`${prefix}-role-policy-versions`]: joinCapped(policyVersions, MAX_FIELD_CHARS),
         [`${prefix}-role-policy-types`]: joinCapped(policyTypes, MAX_FIELD_CHARS),
@@ -285,4 +316,4 @@ async function getAttachedPolicyNames(roleName) {
     }
 }
 
-module.exports = { getRoleSecurityProfile, getAttachedPolicyNames };
+module.exports = { getRoleSecurityProfile, getAttachedPolicyNames, parsePolicyDocument, toArray };

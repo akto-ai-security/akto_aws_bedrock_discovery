@@ -2,6 +2,10 @@
  * Shared configuration, tunables, and AWS SDK client instances.
  * Every other module in this function reads its settings from here.
  */
+const { BedrockClient } = require('@aws-sdk/client-bedrock');
+const { ECSClient } = require('@aws-sdk/client-ecs');
+const { CloudTrailClient } = require('@aws-sdk/client-cloudtrail');
+const { SecretsManagerClient } = require('@aws-sdk/client-secrets-manager');
 const { BedrockAgentClient } = require('@aws-sdk/client-bedrock-agent');
 const { BedrockAgentCoreControlClient } = require('@aws-sdk/client-bedrock-agentcore-control');
 const { CloudWatchLogsClient } = require('@aws-sdk/client-cloudwatch-logs');
@@ -206,6 +210,13 @@ module.exports = {
     SEND_CONCURRENCY, FILE_CONCURRENCY, MAX_CATCHUP_DAYS, LISTING_SLACK_MS,
     SCHEDULE_INTERVAL_MS, RUN_BUDGET_MS, S3_BUDGET_SHARE, S3_BUDGET_MS, INGEST_SERVICE_AGENT_TRAFFIC,
     ENABLE_NHI_DISCOVERY,
+    NHI_TASK_FAMILY: process.env.NHI_TASK_FAMILY || '',
+    NHI_SECRET_PREFIX: process.env.NHI_SECRET_PREFIX || '',
+    NHI_CREATOR_HISTORY: process.env.NHI_CREATOR_HISTORY === 'true',
+    bedrockClient: new BedrockClient({ region: AWS_REGION }),
+    ecsClient: new ECSClient({ region: AWS_REGION }),
+    trailClient: new CloudTrailClient({ region: AWS_REGION }),
+    secretsClient: new SecretsManagerClient({ region: AWS_REGION }),
     RUNTIME_LOG_GROUP_PREFIX, MAX_LOG_EVENTS_PER_FETCH, TRACE_LOOKBACK_DAYS, TRACE_CHUNK_EVENTS, TRACE_MARKERS_PREFIX, TRACE_MANIFEST_KEY,
     INTERCEPTOR_LAMBDA_ARN, INTERCEPTION_POINTS, INCLUDE_GATEWAY_IDS, EXCLUDE_GATEWAY_IDS, INTERCEPTOR_DRY_RUN,
     GATEWAY_MARKERS_PREFIX, GATEWAY_MANIFEST_KEY, GATEWAY_NAME_MAP_MAX_BYTES,
