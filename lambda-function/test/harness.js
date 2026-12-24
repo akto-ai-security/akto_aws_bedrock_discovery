@@ -54,7 +54,7 @@ function load(state, env = {}) {
         BEDROCK_AWS_REGION: 'us-east-1', AWS_ACCOUNT_ID: '1',
         // Cleared every load: process.env persists, so a value tuned by one scenario
         // would silently leak into the next.
-        NHI_DISCOVERY_ONLY: '', NHI_EXPIRY_SECRET_ARNS: '', ENABLE_NHI_DISCOVERY: '', NHI_SECRET_PREFIX: '', NHI_CREATOR_HISTORY: '', SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
+        NHI_RUNTIME: '', NHI_TRAIL_LOG_GROUP: '', NHI_DISCOVERY_ONLY: '', ENABLE_NHI_DISCOVERY: '', NHI_SECRET_PREFIX: '', NHI_CREATOR_HISTORY: '', SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
         SCHEDULE_INTERVAL_MS: '', INGEST_SERVICE_AGENT_TRAFFIC: '',
         LOOKBACK_DAYS: '', MAX_CATCHUP_DAYS: '', SEND_CONCURRENCY: '', FILE_CONCURRENCY: '',
         DEPLOYMENT_MODE: '', BEDROCK_LOGGING_MODE: '', BEDROCK_BUCKET_BASE_NAME: '', ...env

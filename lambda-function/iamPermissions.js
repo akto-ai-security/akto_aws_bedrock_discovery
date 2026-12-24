@@ -113,7 +113,7 @@ function absorbStatements(document, acc, policy) {
             .filter((a) => typeof a === 'string');
         const resources = toArray(statement.Resource).filter((r) => typeof r === 'string');
         if (acc.nhiStatements && (statement.NotAction || actions.length > 40 || resources.length > 40)) acc.truncated = true;
-        if (acc.nhiStatements && !statement.NotAction && actions.some(a => /^(secretsmanager:|sts:|ssm:|bedrock-agentcore:|\*$)/i.test(a))) {
+        if (acc.nhiStatements && !statement.NotAction && actions.some(a => /^(secretsmanager:|sts:|ssm:|bedrock-agentcore:|bedrock:|s3:|s3vectors:|aoss:|es:|kms:|rds-data:|rds-db:|dynamodb:|\*$)/i.test(a))) {
             if (acc.nhiStatements.length < 50) {
                 acc.nhiStatements.push({
                     policy, effect: statement.Effect, actions: actions.slice(0, 40), resources: resources.slice(0, 40),
@@ -297,7 +297,7 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
     };
 
     if (ENABLE_NHI_DISCOVERY) Object.defineProperty(tags, 'nhi', { value: {
-        roleTags, managedPolicyArns: attachedArns, identityStatements: acc.nhiStatements,
+        roleTags, principals: [...acc.trustPrincipals].slice(0,40), managedPolicyArns: attachedArns, identityStatements: acc.nhiStatements,
         statementsTruncated: Boolean(acc.truncated), policyReadErrors: [...policyReadErrors]
     } });
     return cacheSet(cacheKey, tags);

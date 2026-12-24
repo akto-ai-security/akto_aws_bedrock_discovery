@@ -362,6 +362,7 @@ async function discoverySnapshot(event, timeLeft) {
         const warnings = payload.discoveryWarnings || [];
         if (!payload.nhiSchemaVersion && payload.resourceType !== 'GATEWAY') warnings.push('Base discovery only');
         return { resource: payload.resourceName, type: payload.resourceType, identities: identities.length,
+            roleEvents: identities.reduce((n, row) => n + (row.metadata?.bindings || []).filter(b => b.evidence === 'CloudTrail').length, 0),
             mcpIdentities: identities.filter(row => row.usedFor === 'MCP_SERVER').length, warnings };
     });
     const { sent, quarantined } = await sendToDataIngestionService(messages, timeLeft, event.token);

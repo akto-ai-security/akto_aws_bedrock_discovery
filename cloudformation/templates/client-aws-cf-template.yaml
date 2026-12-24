@@ -68,21 +68,26 @@ Parameters:
     Default: ''
     AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
     Description: Optional customer secret name prefix for metadata on linked secrets. Leave blank for AgentCore-managed secrets only.
-  NhiExpirySecretArns:
+  NhiRuntime:
     Type: String
-    Default: 'ALL'
-    MaxLength: 1500
-    AllowedPattern: '^$|^ALL$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6}(,arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6})*$'
-    Description: With NHI enabled, ALL grants the Lambda plaintext access to every current secret in this account and region. Discovery inspects linked API key providers for expiry. Supply comma-separated full secret ARNs to narrow access or leave empty to disable.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Correlate role activity over the last 24 hours. Grants regional CloudTrail lookup and Lambda configuration reads, which can expose environment variables. Only the role and exact local Secrets Manager ARN references are retained. STS session lookup covers seven days.
+  NhiTrailLogGroup:
+    Type: String
+    Default: ''
+    AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
+    Description: Optional existing CloudWatch Logs group receiving regional CloudTrail data events. Does not create or enable a trail.
   NhiCreatorHistory:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
     Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
-  NhiAllExpirySecrets: !Equals [!Ref NhiExpirySecretArns, 'ALL']
-  NhiExpiryEnabled: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiExpirySecretArns, '']]]
   NhiCustomerSecrets: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiSecretPrefix, '']]]
+  NhiRuntimeEnabled: !And [!Condition NhiEnabled, !Equals [!Ref NhiRuntime, 'true']]
+  NhiReadEvents: !Or [!Condition NhiHistory, !Condition NhiRuntimeEnabled]
+  NhiReadTrailLogs: !And [!Condition NhiRuntimeEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
   NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
   NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
   # Gates every interception resource. When false this stack is exactly the
@@ -136,8 +141,11 @@ Resources:
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/*'
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
                 - Effect: Allow
-                  Action: [bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup]
+                  Action: [bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup, bedrock:ListAgentKnowledgeBases]
                   Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+                - Effect: Allow
+                  Action: [bedrock:GetKnowledgeBase, bedrock:ListDataSources, bedrock:GetDataSource]
+                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*'
                 - Effect: Allow
                   Action: bedrock-agentcore:ListGateways
                   Resource: '*'
@@ -167,27 +175,25 @@ Resources:
                   Action: iam:ListPolicyTags
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
                 - !If
-                  - NhiHistory
+                  - NhiRuntimeEnabled
+                  - Effect: Allow
+                    Action: lambda:GetFunctionConfiguration
+                    Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiReadTrailLogs
+                  - Effect: Allow
+                    Action: logs:FilterLogEvents
+                    Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiReadEvents
                   - Effect: Allow
                     Action: cloudtrail:LookupEvents
                     Resource: '*'
                     Condition:
                       StringEquals:
                         aws:RequestedRegion: !Ref AWS::Region
-                  - !Ref AWS::NoValue
-                - !If
-                  - NhiExpiryEnabled
-                  - Effect: Allow
-                    Action: secretsmanager:GetSecretValue
-                    Resource: !If
-                      - NhiAllExpirySecrets
-                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:*'
-                      - !Split [',', !Ref NhiExpirySecretArns]
-                    Condition:
-                      StringEquals:
-                        aws:ResourceAccount: !Ref AWS::AccountId
-                        aws:RequestedRegion: !Ref AWS::Region
-                        secretsmanager:VersionStage: AWSCURRENT
                   - !Ref AWS::NoValue
                 - !If
                   - NhiCustomerSecrets
@@ -287,8 +293,9 @@ Resources:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
           ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
-          NHI_EXPIRY_SECRET_ARNS: !If [NhiExpiryEnabled, !Ref NhiExpirySecretArns, '']
           NHI_SECRET_PREFIX: !If [NhiCustomerSecrets, !Ref NhiSecretPrefix, '']
+          NHI_RUNTIME: !If [NhiRuntimeEnabled, 'true', 'false']
+          NHI_TRAIL_LOG_GROUP: !If [NhiReadTrailLogs, !Ref NhiTrailLogGroup, '']
           NHI_CREATOR_HISTORY: !If [NhiHistory, 'true', 'false']
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix

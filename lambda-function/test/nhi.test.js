@@ -335,52 +335,6 @@ test('gateway discovery keeps standalone assets and enriches only the linked har
     assert.equal((await discoverAll()).length, 0);
 });
 
-test('ALL inspects current linked secrets in the local account and region only', async () => {
-    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: 'ALL' });
-    const inspect = modules('nhiMetadata').inspectExpiry;
-    const run = (_, f) => f();
-    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:external-123456';
-    const reads = [];
-    config.secretsClient.send = async command => {
-        reads.push(command.input);
-        return { SecretString: JSON.stringify({ apiKey: 'PRIVATE', expires_at: 1890000000 }) };
-    };
-    assert.deepEqual(await inspect(undefined, run), { expirySource: 'No secret reference' });
-    assert.deepEqual(await inspect(arn.replace(':1:', ':2:'), run), { expirySource: 'External secret' });
-    assert.deepEqual(await inspect(arn.replace('us-east-1', 'us-west-2'), run), { expirySource: 'External secret' });
-    assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
-    assert.deepEqual(reads, [{ SecretId: arn, VersionStage: 'AWSCURRENT' }]);
-});
-
-test('only explicitly allowed provider secrets yield an expiry and never expose token material', async () => {
-    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:demo-123456';
-    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: arn });
-    const inspect = modules('nhiMetadata').inspectExpiry;
-    const run = (_, f) => f();
-    const encoded = data => Buffer.from(JSON.stringify(data)).toString('base64url');
-    const jwt = [encoded({ alg: 'RS256' }), encoded({ exp: 1800000000, sub: 'PRIVATE' }), 'signature'].join('.');
-    let value = jwt;
-    let reads = 0;
-    config.secretsClient.send = async command => {
-        reads++;
-        assert.equal(command.constructor.name, 'GetSecretValueCommand');
-        assert.deepEqual(command.input, { SecretId: arn, VersionStage: 'AWSCURRENT' });
-        return { SecretString: value };
-    };
-    assert.deepEqual(await inspect(arn + 'x', run), { expirySource: 'Inspection disabled' });
-    assert.equal(reads, 0);
-    for (const input of [jwt, JSON.stringify({ apiKey: jwt }), JSON.stringify({ access_token: jwt })]) {
-        value = input;
-        assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1800000000, expirySource: 'JWT exp (unverified)' });
-    }
-    value = JSON.stringify({ expires_at: 1890000000, access_token: 'PRIVATE' });
-    assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
-    for (const input of ['opaque', '{broken', 'a.b.c', '{"expires_at": "PRIVATE"}']) {
-        value = input;
-        assert.deepEqual(await inspect(arn, run), { expirySource: 'No embedded expiry' });
-    }
-});
-
 test('only Bedrock agents get NHI records even with IAM callers in the manifest', async () => {
     const { modules, state } = fixture();
     const remaining = () => 200000;
@@ -402,24 +356,6 @@ test('standalone resources never receive NHI enrichment', async () => {
         const message = { requestPayload: '{}', tag: '{}' };
         await nhi.enrich(message, { resourceType }, {}, gatewayArn, {});
         assert.equal(message.requestPayload, '{}');
-    }
-});
-
-test('expiry inspection distinguishes missing, denied and unreadable secrets without exposing values', async () => {
-    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: 'ALL' });
-    const inspect = modules('nhiMetadata').inspectExpiry;
-    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:example-123456';
-    const run = (_, f) => f();
-    for (const [name, expirySource] of [['AccessDeniedException', 'Access denied'], ['ResourceNotFoundException', 'Current secret unavailable']]) {
-        config.secretsClient.send = async () => { throw awsError(name); };
-        assert.deepEqual(await inspect(arn, run), { expirySource });
-    }
-    assert.deepEqual(await inspect(arn, async () => ({})), { expirySource: 'Inspection incomplete' });
-    config.secretsClient.send = async () => ({ SecretBinary: Buffer.from('PRIVATE') });
-    assert.deepEqual(await inspect(arn, run), { expirySource: 'Unsupported secret format' });
-    for (const expires_at of ['1893456000', '2030-01-01T00:00:00Z']) {
-        config.secretsClient.send = async () => ({ SecretString: JSON.stringify({ expires_at, apiKey: 'PRIVATE' }) });
-        assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1893456000, expirySource: 'Secret expires_at' });
     }
 });
 
@@ -448,4 +384,204 @@ test('unified discovery snapshot uses the configured DIS endpoint and skips runt
     }
     assert.equal(posts, 2);
     assert.ok(!state.manifest && !state.traceManifest && !state.lock);
+});
+
+test('linked tool activity preserves role boundaries and strips raw audit data', async () => {
+    const { config, modules } = fixture({ NHI_RUNTIME: 'true', NHI_TRAIL_LOG_GROUP: 'trail' });
+    const fn = 'arn:aws:lambda:us-east-1:1:function:maps';
+    const toolRole = role + '-tool';
+    const secret = 'arn:aws:secretsmanager:us-east-1:1:secret:maps';
+    config.lambdaClient.send = async command => command.constructor.name === 'GetFunctionConfigurationCommand'
+        ? { Role: toolRole, Environment: { Variables: { PASSWORD: 'PRIVATE' } } } : {};
+    config.bedrockAgentCoreControlClient.send = async command => {
+        switch (command.constructor.name) {
+            case 'GetHarnessCommand': return { harness };
+            case 'GetGatewayCommand': return { gatewayArn, roleArn: role, protocolType: 'MCP' };
+            case 'ListGatewayTargetsCommand': return { items: [{ targetId: 't', name: 'maps' }] };
+            case 'GetGatewayTargetCommand': return { name: 'maps', targetId: 't', targetConfiguration: { mcp: { lambda: { lambdaArn: fn } } } };
+            default: return {};
+        }
+    };
+    const event = { userIdentity: { type: 'AssumedRole', accountId: '1', sessionContext: { sessionIssuer: { arn: toolRole } } },
+        eventTime: new Date().toISOString(), eventName: 'GetSecretValue', eventSource: 'secretsmanager.amazonaws.com',
+        awsRegion: 'us-east-1', recipientAccountId: '1', requestParameters: { secretId: secret, other: 'PRIVATE' } };
+    config.trailClient.send = async command => command.input.NextToken ? { Events: [{ CloudTrailEvent: JSON.stringify(event) }] } :
+        { NextToken: 'next', Events: [event, { ...event, awsRegion: 'other' }, { ...event, recipientAccountId: '2' },
+            { ...event, eventTime: new Date(0).toISOString() }, { ...event, errorCode: 'AccessDenied' },
+            { ...event, userIdentity: { ...event.userIdentity, sessionContext: { sessionIssuer: { arn: role + '-collector' } } } }]
+            .map(e => ({ CloudTrailEvent: JSON.stringify(e) })) };
+    config.cloudWatchLogsClient.send = async () => ({ events: [{ message: JSON.stringify({ ...event, eventCategory: 'Data',
+        eventName: 'GetObject', eventSource: 's3.amazonaws.com', resources: [{ ARN: 'arn:aws:s3:::lab/PRIVATE' }] }) }] });
+    const message = await discover(modules);
+    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
+    const rows = JSON.parse(message.requestPayload).nhiIdentities;
+    const events = row => row.metadata.bindings.filter(b => b.evidence === 'CloudTrail');
+    assert.equal(events(rows.find(r => r.source === role)).length, 0);
+    const tool = rows.find(r => r.source === toolRole);
+    assert.equal(tool.metadata.functionArn, fn);
+    assert.equal(events(tool).length, 3);
+    assert.deepEqual(events(tool).map(e => e.status).sort(), ['Failed', 'Observed', 'Observed']);
+    assert.ok(events(tool).some(e => e.arn === 'arn:aws:s3:::lab'));
+    assert.equal(rows.filter(r => r.identityType === 'IAM role').length, 2);
+});
+
+test('STS expires only the matching temporary key on the linked role and never serializes credentials', async () => {
+    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const key = 'ASIA123456789012WXYZ';
+    const other = 'ASIAABCDEFGHIJKLWXYZ';
+    const created = new Date(Date.now() - 5000).toISOString();
+    const expiry = new Date(Date.now() + 3600000).toISOString();
+    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:lab';
+    const event = accessKeyId => ({ CloudTrailEvent: JSON.stringify({
+        eventName: 'GetSecretValue', eventSource: 'secretsmanager.amazonaws.com', eventTime: created,
+        userIdentity: { type: 'AssumedRole', accountId: '1', accessKeyId,
+            sessionContext: { sessionIssuer: { arn: role }, attributes: { creationDate: created } } },
+        awsRegion: 'us-east-1', recipientAccountId: '1', resources: [{ ARN: arn }]
+    }) });
+    const issuance = (roleArn, accessKeyId, expiration) => ({ EventName: 'AssumeRole', CloudTrailEvent: JSON.stringify({
+        eventSource: 'sts.amazonaws.com', eventName: 'AssumeRole', eventTime: created, recipientAccountId: '1',
+        requestParameters: { roleArn }, responseElements: { credentials: {
+            accessKeyId, expiration, sessionToken: 'PRIVATE', secretAccessKey: 'PRIVATE'
+        } }
+    }) });
+    let lookups = 0;
+    config.trailClient.send = async command => {
+        const filter = command.input.LookupAttributes[0];
+        if (filter.AttributeKey === 'EventName') return { Events: [event(key), event(other), event(key)] };
+        assert.equal(filter.AttributeValue, role);
+        lookups++;
+        return { Events: [issuance(role, key, expiry), issuance(role + '-other', other, expiry), issuance(role, other, 'invalid')] };
+    };
+    const msg = await discover(modules, 'AGENT');
+    const rows = JSON.parse(msg.requestPayload).nhiIdentities;
+    assert.equal(rows.length, 1);
+    const bindings = rows[0].metadata.bindings.filter(b => b.evidence === 'CloudTrail');
+    assert.equal(bindings.length, 2);
+    assert.equal(new Set(bindings.map(b => b.id)).size, 2);
+    assert.ok(bindings.every(b => b.keyIdSuffix === 'WXYZ' && b.createdAt === created));
+    assert.deepEqual(bindings.map(b => b.credentialExpiry).filter(Boolean), [expiry]);
+    assert.equal(rows[0].metadata.credentialExpiry, undefined);
+    assert.equal(lookups, 1);
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE|ASIA[A-Z0-9]{16}|sessionToken|secretAccessKey/);
+});
+
+test('declared IAM user belongs to the discovered asset and keeps ordinary and dated keys separate', async () => {
+    const { config, modules, state } = fixture();
+    const principal = 'arn:aws:iam::1:user/team/client';
+    state.tags = { 'akto:nhi-iam-user': principal };
+    const original = config.iamClient.send;
+    config.iamClient.send = async command => {
+        switch (command.constructor.name) {
+            case 'GetUserCommand': return { User: { Arn: principal, UserName: 'client' } };
+            case 'ListAccessKeysCommand': return { AccessKeyMetadata: [{ AccessKeyId: 'AKIAPRIVATE0001', Status: 'Active', UserName: 'client' }] };
+            case 'GetAccessKeyLastUsedCommand': return { AccessKeyLastUsed: { ServiceName: 'bedrock' } };
+            case 'ListServiceSpecificCredentialsCommand':
+                assert.equal(command.input.UserName, 'client');
+                assert.equal(command.input.ServiceName, 'bedrock.amazonaws.com');
+                return { ServiceSpecificCredentials: [{ UserName: 'client', ServiceName: 'bedrock.amazonaws.com',
+                    ServiceSpecificCredentialId: 'ACCAPRIVATE0002', Status: 'Expired', ExpirationDate: new Date('2026-01-01') }] };
+            default: return original(command);
+        }
+    };
+    const msg = await discover(modules, 'AGENT');
+    const keys = JSON.parse(msg.requestPayload).nhiIdentities.filter(r => r.metadata.principal);
+    assert.equal(keys.length, 2);
+    assert.ok(keys.every(r => r.deviceId === agent.agentArn && r.source.startsWith(principal + '#') && r.metadata.evidence === 'Declared IAM user'));
+    assert.equal(keys[0].metadata.credentialExpiry, undefined);
+    assert.equal(keys[1].metadata.credentialExpiry, '2026-01-01T00:00:00.000Z');
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE/);
+    state.tags = { 'akto:nhi-iam-user': 'arn:aws:iam::2:user/client' };
+    assert.equal(JSON.parse((await discover(modules, 'AGENT')).requestPayload).nhiIdentities.length, 1);
+});
+
+test('only the matching IAM key can be attributed to a successful invocation of a discovered agent alias', async () => {
+    const { config, modules } = fixture({ NHI_RUNTIME: 'true', NHI_TRAIL_LOG_GROUP: 'audit' });
+    const principal = 'arn:aws:iam::1:user/client';
+    const event = { eventCategory: 'Data', eventSource: 'bedrock.amazonaws.com', eventName: 'InvokeAgent',
+        awsRegion: 'us-east-1', recipientAccountId: '1', eventTime: new Date().toISOString(),
+        userIdentity: { accountId: '1', type: 'IAMUser', accessKeyId: 'AKIAPRIVATE0001', arn: principal },
+        resources: [{ ARN: 'arn:aws:bedrock:us-east-1:1:agent-alias/A/B' }] };
+    const second = { ...event, userIdentity: { ...event.userIdentity, accessKeyId: 'AKIAPRIVATE0002' } };
+    config.cloudWatchLogsClient.send = async () => ({ events: [event, { ...second, errorCode: 'AccessDenied' },
+        { ...second, resources: [{ ARN: 'arn:aws:bedrock:us-east-1:1:agent-alias/OTHER/B' }] }].map(e => ({ message: JSON.stringify(e) })) });
+    const original = config.iamClient.send;
+    config.iamClient.send = async command => {
+        switch (command.constructor.name) {
+            case 'GetUserCommand': return { User: { Arn: principal } };
+            case 'ListAccessKeysCommand': return { AccessKeyMetadata: [event, second].map(e => ({ UserName: 'client', AccessKeyId: e.userIdentity.accessKeyId })) };
+            case 'ListServiceSpecificCredentialsCommand': return {};
+            case 'GetAccessKeyLastUsedCommand': return {};
+            default: return original(command);
+        }
+    };
+    const msg = await discover(modules, 'AGENT');
+    const keys = JSON.parse(msg.requestPayload).nhiIdentities.filter(r => r.metadata.principal);
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0].metadata.keyIdSuffix, '0001');
+    assert.equal(keys[0].metadata.eventName, 'InvokeAgent');
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE/);
+});
+
+test('an associated knowledge base reuses its role and keeps storage out of identity rows', async () => {
+    const { config, modules } = fixture();
+    const kbRole = role + '-kb';
+    const original = config.bedrockAgentClient.send;
+    config.bedrockAgentClient.send = async command => {
+        switch (command.constructor.name) {
+            case 'ListAgentKnowledgeBasesCommand':
+                assert.equal(command.input.agentVersion, 'DRAFT');
+                return { agentKnowledgeBaseSummaries: [{ knowledgeBaseId: 'KB', knowledgeBaseState: 'DISABLED' }] };
+            case 'GetKnowledgeBaseCommand': return { knowledgeBase: {
+                knowledgeBaseArn: 'arn:aws:bedrock:us-east-1:1:knowledge-base/KB', roleArn: kbRole, name: 'Handbook',
+                storageConfiguration: { type: 'OPENSEARCH_SERVERLESS', privateField: 'PRIVATE' }
+            } };
+            case 'ListDataSourcesCommand': return { dataSourceSummaries: [{ dataSourceId: 'S' }] };
+            case 'GetDataSourceCommand': return { dataSource: { dataSourceConfiguration: { type: 'S3',
+                s3Configuration: { bucketArn: 'arn:aws:s3:::demo' } }, serverSideEncryptionConfiguration: { kmsKeyArn: 'key' } } };
+            default: return original(command);
+        }
+    };
+    const message = await discover(modules, 'AGENT');
+    const rows = JSON.parse(message.requestPayload).nhiIdentities;
+    assert.equal(rows.length, 2);
+    const kb = rows.find(row => row.source === kbRole).metadata.bindings[0].knowledgeBase;
+    assert.equal(kb.dataSources[0].kmsKeyArn, 'key');
+    assert.equal(kb.dataSources[0].bucketArn, 'arn:aws:s3:::demo');
+    assert.equal(kb.state, 'DISABLED');
+    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
+});
+
+test('function configuration emits only exact same-region secret references and discards environment values', async () => {
+    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const secret = 'arn:aws:secretsmanager:us-east-1:1:secret:demo-000000';
+    config.lambdaClient.send = async cmd => cmd.constructor.name === 'GetFunctionConfigurationCommand' ?
+        { Role: role, Environment: { Variables: { REF: secret, PASSWORD: 'PRIVATE', OTHER: secret.replace(':1:', ':2:') } } } : {};
+    const result = await modules('nhiMetadata').lambdaMetadata('arn:aws:lambda:us-east-1:1:function:demo', (_, fn) => fn());
+    assert.deepEqual(result.secretReferences, [secret]);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+    const calls = [];
+    config.secretsClient.send = async cmd => { calls.push(cmd.constructor.name); return {}; };
+    await modules('nhiMetadata').secretMetadata('arn:aws:secretsmanager:us-east-1:1:secret:bedrock-agentcore-identity!default/demo', (_, fn) => fn());
+    assert.deepEqual(calls, ['DescribeSecretCommand', 'GetResourcePolicyCommand', 'ListSecretVersionIdsCommand']);
+});
+
+test('a role with no recent tool calls keeps the latest expired STS session in a seven day window', async () => {
+    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const issued = new Date(Date.now() - 2 * 86400000).toISOString();
+    const expiry = new Date(Date.now() - 2 * 86400000 + 3600000).toISOString();
+    config.trailClient.send = async cmd => {
+        if (cmd.input.LookupAttributes[0].AttributeKey === 'EventName') return { Events: [] };
+        assert.equal(cmd.input.EndTime - cmd.input.StartTime, 7 * 86400000);
+        return { Events: [{ EventName: 'AssumeRole', CloudTrailEvent: JSON.stringify({
+            eventSource: 'sts.amazonaws.com', eventName: 'AssumeRole', recipientAccountId: '1', eventTime: issued,
+            requestParameters: { roleArn: role }, responseElements: { credentials: {
+                accessKeyId: 'ASIA123456789012ABCD', expiration: expiry, sessionToken: 'PRIVATE'
+            } }
+        }) }] };
+    };
+    const msg = await discover(modules, 'AGENT');
+    const bindings = JSON.parse(msg.requestPayload).nhiIdentities[0].metadata.bindings;
+    assert.equal(bindings.find(b => b.evidence === 'STS issuance').credentialExpiry, expiry);
+    assert.equal(bindings.find(b => b.evidence === 'STS history').status, 'Checked');
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE|ASIA123456789012ABCD/);
 });

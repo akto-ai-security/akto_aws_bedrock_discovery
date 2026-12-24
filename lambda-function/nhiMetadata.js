@@ -1,12 +1,12 @@
-const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand } = require('@aws-sdk/client-bedrock-agent');
+const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand, ListAgentKnowledgeBasesCommand, GetKnowledgeBaseCommand, ListDataSourcesCommand, GetDataSourceCommand } = require('@aws-sdk/client-bedrock-agent');
 const { GetResourcePolicyCommand: CorePolicy } = require('@aws-sdk/client-bedrock-agentcore-control');
 const { LookupEventsCommand } = require('@aws-sdk/client-cloudtrail');
-const { GetPolicyCommand, ListTagsCommand } = require('@aws-sdk/client-lambda');
+const { GetFunctionConfigurationCommand, GetPolicyCommand, ListTagsCommand } = require('@aws-sdk/client-lambda');
 const { ListPolicyTagsCommand } = require('@aws-sdk/client-iam');
-const { GetResourcePolicyCommand, GetSecretValueCommand, DescribeSecretCommand, ListSecretVersionIdsCommand } = require('@aws-sdk/client-secrets-manager');
+const { GetResourcePolicyCommand, DescribeSecretCommand, ListSecretVersionIdsCommand } = require('@aws-sdk/client-secrets-manager');
 const { parsePolicyDocument, toArray } = require('./iamPermissions');
 const { listAllPages } = require('./traceDiscovery');
-const { AWS_ACCOUNT_ID, AWS_REGION, NHI_EXPIRY_SECRET_ARNS, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
+const { AWS_ACCOUNT_ID, AWS_REGION, NHI_RUNTIME, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
     bedrockAgentClient, bedrockAgentCoreControlClient: core, iamClient, lambdaClient,
     secretsClient, trailClient } = require('./config');
 
@@ -40,17 +40,21 @@ function policySummary(raw) {
 
 let nextLookup = 0;
 
+async function lookupHistory(input) {
+    const delay = Math.max(0, nextLookup - Date.now());
+    nextLookup = Date.now() + delay + 510;
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    return trailClient.send(new LookupEventsCommand(input));
+}
+
 async function creator(arn, type, optional) {
     if (!NHI_CREATOR_HISTORY) return;
     const eventName = { AGENT: 'CreateAgent', HARNESS: 'CreateHarness', RUNTIME: 'CreateAgentRuntime' }[type];
     const id = arn.split('/').pop();
     for (const value of [arn, id]) {
-        const delay = nextLookup - Date.now();
-        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
-        nextLookup = Date.now() + 510;
-        const result = await optional('Creator history', () => trailClient.send(new LookupEventsCommand({
+        const result = await optional('Creator history', () => lookupHistory({
             LookupAttributes: [{ AttributeKey: 'ResourceName', AttributeValue: value }], MaxResults: 50
-        })));
+        }));
         if (!result.Events) return;
         const event = result.Events.find(e => e.EventName === eventName && e.Resources?.some(r =>
             r.ResourceName === arn || (r.ResourceName === id && e.EventSource === (type === 'AGENT' ? 'bedrock.amazonaws.com' : 'bedrock-agentcore.amazonaws.com'))));
@@ -62,44 +66,6 @@ async function creator(arn, type, optional) {
             if (principal) return { principal, eventName, time: event.EventTime };
         }
     }
-}
-
-async function inspectExpiry(arn, optional) {
-    if (!arn) return { expirySource: 'No secret reference' };
-    if (!arn.startsWith(secretBase)) return { expirySource: 'External secret' };
-    if (!NHI_EXPIRY_SECRET_ARNS.has('ALL') && !NHI_EXPIRY_SECRET_ARNS.has(arn)) return { expirySource: 'Inspection disabled' };
-    const result = await optional('Token expiry', async () => {
-        let secret;
-        try {
-            secret = await secretsClient.send(new GetSecretValueCommand({ SecretId: arn, VersionStage: 'AWSCURRENT' }));
-        } catch (error) {
-            if (['AccessDeniedException', 'AccessDenied'].includes(error.name)) return { expirySource: 'Access denied' };
-            if (error.name === 'ResourceNotFoundException') return { expirySource: 'Current secret unavailable' };
-            throw error;
-        }
-        const { SecretString } = secret;
-        const unavailable = { expirySource: 'No embedded expiry' };
-        if (!SecretString) return { expirySource: 'Unsupported secret format' };
-        try {
-            const data = SecretString.trimStart().startsWith('{') ? JSON.parse(SecretString) : {};
-            const valid = value => Number.isSafeInteger(value) && value > 0 && value <= 253402300799;
-            const raw = data.expires_at;
-            const epoch = typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:\d{2})$/.test(raw)
-                ? Math.floor(Date.parse(raw) / 1000) : typeof raw === 'string' && /^\d{1,12}$/.test(raw) ? Number(raw) : raw;
-            if (valid(epoch)) return { accessTokenExpiresAt: epoch, expirySource: 'Secret expires_at' };
-            const token = data.access_token ?? data.apiKey ?? data.api_key ?? SecretString;
-            if (typeof token !== 'string') return unavailable;
-            const parts = token.split('.');
-            if (parts.length !== 3 || !parts.every(part => /^[A-Za-z0-9_-]+$/.test(part))) return unavailable;
-            const decode = part => JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
-            if (typeof decode(parts[0])?.alg !== 'string') return unavailable;
-            const exp = decode(parts[1])?.exp;
-            return valid(exp) ? { accessTokenExpiresAt: exp, expirySource: 'JWT exp (unverified)' } : unavailable;
-        } catch {
-            return unavailable;
-        }
-    });
-    return result.expirySource ? result : { expirySource: 'Inspection incomplete' };
 }
 
 async function secretMetadata(arn, optional) {
@@ -142,7 +108,13 @@ async function lambdaMetadata(arn, optional) {
             throw error;
         }
     });
-    return { functionOwnership: ownership(tags.Tags), invocationPolicy: policySummary(policy.Policy) };
+    const references = NHI_RUNTIME ? await optional('Function role', async () => {
+        const result = await lambdaClient.send(new GetFunctionConfigurationCommand({ FunctionName: arn }));
+        const secretReferences = [...new Set(Object.values(result.Environment?.Variables || {}).filter(value =>
+            typeof value === 'string' && value.startsWith(secretBase) && /^[a-zA-Z0-9_+=.@/-]+-[a-zA-Z0-9]{6}$/.test(value.slice(secretBase.length))))];
+        return { executionRoleArn: result.Role, secretReferences };
+    }) : {};
+    return { ...references, functionOwnership: ownership(tags.Tags), invocationPolicy: policySummary(policy.Policy) };
 }
 
 async function managedPolicies(arns, optional) {
@@ -156,6 +128,35 @@ async function managedPolicies(arns, optional) {
         policies.push({ arn, ...ownership(tags) });
     }
     return policies;
+}
+
+async function knowledgeBases(agentId, agentVersion, optional) {
+    const links = await listAllPages(nextToken => optional('Knowledge base associations', () =>
+        bedrockAgentClient.send(new ListAgentKnowledgeBasesCommand({ agentId, agentVersion, nextToken }))),
+    page => page.agentKnowledgeBaseSummaries);
+    const results = [];
+    for (const { knowledgeBaseId, knowledgeBaseState } of links) {
+        if (!knowledgeBaseId) continue;
+        const { knowledgeBase: kb } = await optional('Knowledge base', () =>
+            bedrockAgentClient.send(new GetKnowledgeBaseCommand({ knowledgeBaseId })));
+        if (!kb?.roleArn || kb.knowledgeBaseArn !== 'arn:aws:bedrock:' + regionAccount + 'knowledge-base/' + knowledgeBaseId) continue;
+        const sources = await listAllPages(nextToken => optional('Knowledge base sources', () =>
+            bedrockAgentClient.send(new ListDataSourcesCommand({ knowledgeBaseId, nextToken }))), page => page.dataSourceSummaries);
+        const dataSources = [];
+        for (const { dataSourceId } of sources) {
+            const { dataSource } = await optional('Knowledge base source', () =>
+                bedrockAgentClient.send(new GetDataSourceCommand({ knowledgeBaseId, dataSourceId })));
+            if (!dataSource) continue;
+            const config = dataSource.dataSourceConfiguration;
+            dataSources.push({ resourceType: config?.type, bucketArn: config?.s3Configuration?.bucketArn,
+                kmsKeyArn: dataSource.serverSideEncryptionConfiguration?.kmsKeyArn });
+        }
+        const storage = kb.storageConfiguration;
+        results.push({ roleArn: kb.roleArn, knowledgeBase: { arn: kb.knowledgeBaseArn, name: kb.name,
+            state: knowledgeBaseState, agentVersion, dataSources, vectorStore: storage?.type,
+            collectionArn: storage?.opensearchServerlessConfiguration?.collectionArn } });
+    }
+    return results;
 }
 
 async function actionInventory(agentId, agentVersion, optional) {
@@ -191,4 +192,4 @@ async function resourcePolicy(resourceArn, optional) {
     return policySummary(result.policy);
 }
 
-module.exports = { ownership, creator, actionInventory, managedPolicies, inspectExpiry, secretMetadata, resourcePolicy, lambdaMetadata };
+module.exports = { lookupHistory, ownership, creator, knowledgeBases, actionInventory, managedPolicies, secretMetadata, resourcePolicy, lambdaMetadata };
