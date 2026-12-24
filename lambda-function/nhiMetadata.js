@@ -1,18 +1,14 @@
-const { ListAgentAliasesCommand, ListAgentVersionsCommand, GetAgentVersionCommand,
-    ListAgentActionGroupsCommand, GetAgentActionGroupCommand } = require('@aws-sdk/client-bedrock-agent');
-const { ListCustomModelsCommand, ListImportedModelsCommand, GetResourcePolicyCommand: ModelPolicy, ListTagsForResourceCommand } = require('@aws-sdk/client-bedrock');
-const { ListGatewaysCommand, ListWorkloadIdentitiesCommand, ListApiKeyCredentialProvidersCommand,
-    ListOauth2CredentialProvidersCommand, GetResourcePolicyCommand: CorePolicy } = require('@aws-sdk/client-bedrock-agentcore-control');
-const { ListTaskDefinitionsCommand, DescribeTaskDefinitionCommand } = require('@aws-sdk/client-ecs');
+const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand } = require('@aws-sdk/client-bedrock-agent');
+const { GetResourcePolicyCommand: CorePolicy } = require('@aws-sdk/client-bedrock-agentcore-control');
 const { LookupEventsCommand } = require('@aws-sdk/client-cloudtrail');
 const { GetPolicyCommand, ListTagsCommand } = require('@aws-sdk/client-lambda');
 const { ListPolicyTagsCommand } = require('@aws-sdk/client-iam');
 const { GetResourcePolicyCommand, DescribeSecretCommand, ListSecretVersionIdsCommand } = require('@aws-sdk/client-secrets-manager');
 const { parsePolicyDocument, toArray } = require('./iamPermissions');
 const { listAllPages } = require('./traceDiscovery');
-const { AWS_ACCOUNT_ID, AWS_REGION, NHI_TASK_FAMILY, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
-    bedrockAgentClient, bedrockClient, bedrockAgentCoreControlClient: core, iamClient, lambdaClient,
-    ecsClient, secretsClient, trailClient, TIME_SAFETY_MARGIN_MS } = require('./config');
+const { AWS_ACCOUNT_ID, AWS_REGION, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
+    bedrockAgentClient, bedrockAgentCoreControlClient: core, iamClient, lambdaClient,
+    secretsClient, trailClient } = require('./config');
 
 const regionAccount = AWS_REGION + ':' + AWS_ACCOUNT_ID + ':';
 const secretBase = 'arn:aws:secretsmanager:' + regionAccount + 'secret:';
@@ -42,45 +38,30 @@ function policySummary(raw) {
     }));
 }
 
-async function inventoryResources(inventory, timeLeft, stats) {
-    const sources = [
-        [core, ListGatewaysCommand, 'items', 'GATEWAY', x => x.gatewayId],
-        [core, ListWorkloadIdentitiesCommand, 'workloadIdentities', 'WORKLOAD', x => x.workloadIdentityArn],
-        [core, ListApiKeyCredentialProvidersCommand, 'credentialProviders', 'API_KEY', x => x.credentialProviderArn],
-        [core, ListOauth2CredentialProvidersCommand, 'credentialProviders', 'OAUTH', x => x.credentialProviderArn],
-        [bedrockClient, ListCustomModelsCommand, 'modelSummaries', 'CUSTOM_MODEL', x => x.modelArn],
-        [bedrockClient, ListImportedModelsCommand, 'modelSummaries', 'IMPORTED_MODEL', x => x.modelArn]
-    ];
-    if (NHI_TASK_FAMILY) sources.push([ecsClient, ListTaskDefinitionsCommand, 'taskDefinitionArns', 'ECS_TASK', x => x,
-        { familyPrefix: NHI_TASK_FAMILY, status: 'ACTIVE', sort: 'DESC' }]);
-    for (const [client, Command, field, type, getId, args] of sources) {
-        let nextToken;
-        do {
-            if (timeLeft() <= TIME_SAFETY_MARGIN_MS) return;
-            try {
-                const page = await client.send(new Command({ ...args, nextToken }));
-                for (const x of page[field] || []) {
-                    const id = getId(x);
-                    if (!id || (type === 'ECS_TASK' && !id.startsWith('arn:aws:ecs:' + regionAccount + 'task-definition/' + NHI_TASK_FAMILY + ':'))) continue;
-                    inventory.set(type + '/' + id, { type, id, name: x.name || x.modelName || id.split('/').pop() });
-                }
-                nextToken = page.nextToken;
-            } catch (error) {
-                (stats.inventoryWarnings ||= []).push(type + ': ' + error.name);
-                break;
-            }
-        } while (nextToken);
-    }
-}
+let nextLookup = 0;
 
-async function creator(arn, optional) {
-    if (!NHI_CREATOR_HISTORY || !arn) return undefined;
-    const result = await optional('Creator history', () => trailClient.send(new LookupEventsCommand({
-        LookupAttributes: [{ AttributeKey: 'ResourceName', AttributeValue: arn }], MaxResults: 50
-    })));
-    const event = result.Events?.find(e => /^(Create|Register|Import)/.test(e.EventName) &&
-        e.Resources?.some(r => r.ResourceName === arn));
-    if (event) return { principal: event.Username, eventName: event.EventName, time: event.EventTime };
+async function creator(arn, type, optional) {
+    if (!NHI_CREATOR_HISTORY) return;
+    const eventName = { AGENT: 'CreateAgent', HARNESS: 'CreateHarness', RUNTIME: 'CreateAgentRuntime' }[type];
+    const id = arn.split('/').pop();
+    for (const value of [arn, id]) {
+        const delay = nextLookup - Date.now();
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        nextLookup = Date.now() + 510;
+        const result = await optional('Creator history', () => trailClient.send(new LookupEventsCommand({
+            LookupAttributes: [{ AttributeKey: 'ResourceName', AttributeValue: value }], MaxResults: 50
+        })));
+        if (!result.Events) return;
+        const event = result.Events.find(e => e.EventName === eventName && e.Resources?.some(r =>
+            r.ResourceName === arn || (r.ResourceName === id && e.EventSource === (type === 'AGENT' ? 'bedrock.amazonaws.com' : 'bedrock-agentcore.amazonaws.com'))));
+        if (event) {
+            let principal = event.Username;
+            if (!principal && event.CloudTrailEvent) {
+                try { principal = JSON.parse(event.CloudTrailEvent).userIdentity?.arn; } catch {}
+            }
+            if (principal) return { principal, eventName, time: event.EventTime };
+        }
+    }
 }
 
 async function secretMetadata(arn, optional) {
@@ -139,40 +120,23 @@ async function managedPolicies(arns, optional) {
     return policies;
 }
 
-async function actionInventory(agentId, optional, role, executionRole) {
-    const pages = (Command, args, field) => listAllPages(nextToken => optional(Command.name,
-        () => bedrockAgentClient.send(new Command({ agentId, ...args, nextToken }))), p => p[field]);
-    const aliases = await pages(ListAgentAliasesCommand, {}, 'agentAliasSummaries');
-    const versions = await pages(ListAgentVersionsCommand, {}, 'agentVersionSummaries');
+async function actionInventory(agentId, agentVersion, optional) {
+    const groups = await listAllPages(nextToken => optional('Action groups', () =>
+        bedrockAgentClient.send(new ListAgentActionGroupsCommand({ agentId, agentVersion, nextToken }))), page => page.actionGroupSummaries);
     const results = [];
-    const all = new Set(['DRAFT', ...versions.map(v => v.agentVersion),
-        ...aliases.flatMap(a => (a.routingConfiguration || []).map(r => r.agentVersion))]);
-    for (const agentVersion of all) {
-        if (!agentVersion) continue;
-        const routes = aliases.filter(a => a.routingConfiguration?.some(r => r.agentVersion === agentVersion));
-        const entry = { agentVersion, aliases: routes.map(a => a.agentAliasName), actionGroups: [] };
-        results.push(entry);
-        if (agentVersion !== 'DRAFT') {
-            const detail = await optional('Agent version', () => bedrockAgentClient.send(new GetAgentVersionCommand({ agentId, agentVersion })));
-            const version = detail.agentVersion;
-            entry.model = version?.foundationModel;
-            entry.role = version?.agentResourceRoleArn;
-            if (entry.role && entry.role !== executionRole) await role(entry.role, 'Version execution role', { agentVersion });
-        }
-        const groups = await pages(ListAgentActionGroupsCommand, { agentVersion }, 'actionGroupSummaries');
-        for (const item of groups) {
-            const result = await optional('Action group details', () => bedrockAgentClient.send(new GetAgentActionGroupCommand({
-                agentId, agentVersion, actionGroupId: item.actionGroupId
-            })));
-            const detail = result.agentActionGroup || item;
-            const functionArn = detail.actionGroupExecutor?.lambda;
-            entry.actionGroups.push({
-                id: item.actionGroupId, name: detail.actionGroupName, state: detail.actionGroupState,
-                executor: functionArn ? 'Lambda' : detail.actionGroupExecutor?.customControl || detail.parentActionSignature || 'Unknown',
-                functions: detail.functionSchema?.functions?.map(f => f.name), functionArn,
-                ...await lambdaMetadata(functionArn, optional)
-            });
-        }
+    for (const item of groups) {
+        const result = await optional('Action group details', () => bedrockAgentClient.send(new GetAgentActionGroupCommand({
+            agentId, agentVersion, actionGroupId: item.actionGroupId
+        })));
+        const detail = result.agentActionGroup || item;
+        const functionArn = detail.actionGroupExecutor?.lambda;
+        results.push({
+            agentVersion,
+            id: item.actionGroupId, name: detail.actionGroupName, state: detail.actionGroupState,
+            executor: functionArn ? 'Lambda' : detail.actionGroupExecutor?.customControl || detail.parentActionSignature || 'Unknown',
+            functions: detail.functionSchema?.functions?.map(f => f.name), functionArn,
+            ...await lambdaMetadata(functionArn, optional)
+        });
     }
     return results;
 }
@@ -189,44 +153,4 @@ async function resourcePolicy(resourceArn, optional) {
     return policySummary(result.policy);
 }
 
-async function modelMetadata(resourceARN, optional) {
-    if (!resourceARN?.startsWith('arn:aws:bedrock:' + regionAccount)) return undefined;
-    const result = await optional('Model tags', () => bedrockClient.send(new ListTagsForResourceCommand({ resourceARN })));
-    const metadata = ownership(result.tags);
-    if (resourceARN.startsWith('arn:aws:bedrock:' + regionAccount + 'custom-model/')) {
-        const response = await optional('Custom model policy', async () => {
-            try {
-                return await bedrockClient.send(new ModelPolicy({ resourceArn: resourceARN }));
-            } catch (error) {
-                if (error.name === 'ResourceNotFoundException') return {};
-                throw error;
-            }
-        });
-        metadata.resourcePolicy = policySummary(response.resourcePolicy);
-    }
-    return metadata;
-}
-
-async function taskMetadata(arn, optional, role, add) {
-    if (!NHI_TASK_FAMILY || !arn.startsWith('arn:aws:ecs:' + regionAccount + 'task-definition/' + NHI_TASK_FAMILY + ':')) return;
-    const result = await optional('Task definition', () => ecsClient.send(new DescribeTaskDefinitionCommand({ taskDefinition: arn, include: ['TAGS'] })));
-    const task = result.taskDefinition || {};
-    if (task.taskRoleArn) await role(task.taskRoleArn, 'ECS task role');
-    if (task.executionRoleArn) await role(task.executionRoleArn, 'ECS execution role');
-    const references = [];
-    for (const c of task.containerDefinitions || []) {
-        const refs = [...(c.secrets || []), ...(c.logConfiguration?.secretOptions || [])];
-        if (c.repositoryCredentials?.credentialsParameter) refs.push({ valueFrom: c.repositoryCredentials.credentialsParameter });
-        for (const ref of refs) {
-            const source = ref.valueFrom?.split(':').slice(0, 7).join(':');
-            if (!source?.startsWith(secretBase) && !source?.startsWith('arn:aws:ssm:' + regionAccount + 'parameter/')) continue;
-            references.push({ container: c.name, source });
-            const storage = source.startsWith(secretBase) ? await secretMetadata(source, optional) : { storage: 'SSM Parameter Store' };
-            add(source, 'Credential reference', storage.storage, 'ECS task configuration', { container: c.name, ...storage });
-        }
-    }
-    return { ...ownership(result.tags), references, taskRole: task.taskRoleArn, executionRole: task.executionRoleArn };
-}
-
-module.exports = { inventoryResources, ownership, creator, actionInventory, managedPolicies, secretMetadata,
-    modelMetadata, resourcePolicy, lambdaMetadata, taskMetadata };
+module.exports = { ownership, creator, actionInventory, managedPolicies, secretMetadata, resourcePolicy, lambdaMetadata };

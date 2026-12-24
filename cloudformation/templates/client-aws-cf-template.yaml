@@ -68,19 +68,13 @@ Parameters:
     Default: ''
     AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
     Description: Optional customer secret name prefix for metadata on linked secrets. Leave blank for AgentCore-managed secrets only.
-  NhiTaskFamily:
-    Type: String
-    Default: ''
-    AllowedPattern: '[A-Za-z0-9_-]{0,120}'
-    Description: Optional ECS family for active task revisions. DescribeTaskDefinition returns configuration including environment variables and requires regional read access.
   NhiCreatorHistory:
     Type: String
-    Default: 'false'
+    Default: 'true'
     AllowedValues: ['true', 'false']
-    Description: Optional regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
+    Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
   NhiCustomerSecrets: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiSecretPrefix, '']]]
-  NhiTasks: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTaskFamily, '']]]
   NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
   NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
   # Gates every interception resource. When false this stack is exactly the
@@ -134,13 +128,10 @@ Resources:
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/*'
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
                 - Effect: Allow
-                  Action: [bedrock:ListAgentAliases, bedrock:ListAgentVersions, bedrock:GetAgentVersion, bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup]
+                  Action: [bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup]
                   Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
                 - Effect: Allow
-                  Action: bedrock:GetResourcePolicy
-                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:custom-model/*'
-                - Effect: Allow
-                  Action: [bedrock:ListCustomModels, bedrock:ListImportedModels, bedrock-agentcore:ListGateways]
+                  Action: bedrock-agentcore:ListGateways
                   Resource: '*'
                   Condition:
                     StringEquals:
@@ -165,15 +156,6 @@ Resources:
                   - NhiHistory
                   - Effect: Allow
                     Action: cloudtrail:LookupEvents
-                    Resource: '*'
-                    Condition:
-                      StringEquals:
-                        aws:RequestedRegion: !Ref AWS::Region
-                  - !Ref AWS::NoValue
-                - !If
-                  - NhiTasks
-                  - Effect: Allow
-                    Action: [ecs:ListTaskDefinitions, ecs:DescribeTaskDefinition, ecs:ListTagsForResource]
                     Resource: '*'
                     Condition:
                       StringEquals:
@@ -278,7 +260,6 @@ Resources:
           AKTO_API_KEY: !Ref AktoApiKey
           ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
           NHI_SECRET_PREFIX: !If [NhiCustomerSecrets, !Ref NhiSecretPrefix, '']
-          NHI_TASK_FAMILY: !If [NhiTasks, !Ref NhiTaskFamily, '']
           NHI_CREATOR_HISTORY: !If [NhiHistory, 'true', 'false']
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix

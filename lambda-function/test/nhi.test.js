@@ -13,32 +13,67 @@ const harness = { harnessId: 'H', harnessName: 'weather', arn: core + 'harness/H
 
 function fixture(env = {}) {
     const state = { agents: [agent], agentMetadata: agent };
-    const app = load(state, env);
+    const app = load(state, { ENABLE_NHI_DISCOVERY: 'true', ...env });
     const messages = [];
     global.fetch = async (_, opts) => {
-        messages.push(...JSON.parse(opts.body).batchData.filter(m => JSON.parse(m.tag)['discovery-type'] === 'NHI_METADATA'));
+        messages.push(...JSON.parse(opts.body).batchData);
         return { ok: true, json: async () => ({}) };
     };
     return { ...app, state, messages };
 }
 
-test('old stacks skip the refresh entirely', async () => {
-    const { handler, state, messages } = fixture();
+async function discover(modules, type = 'HARNESS') {
+    const remaining = () => 200000;
+    const nhi = modules('nhiDiscovery').createNhiEnrichment(remaining);
+    if (type === 'AGENT') return (await modules('discovery').discoverAllNewAgents({}, remaining, nhi))[0];
+    const config = modules('config');
+    const send = config.bedrockAgentCoreControlClient.send;
+    config.bedrockAgentCoreControlClient.send = async command => {
+        if (command.constructor.name === 'ListHarnessesCommand') return { harnesses: type === 'HARNESS' ? [harness] : [] };
+        if (command.constructor.name === 'ListAgentRuntimesCommand') return { agentRuntimes: type === 'RUNTIME' ? [{agentRuntimeId: 'rt', agentRuntimeName: 'demo'}] : [] };
+        return send(command);
+    };
+    return (await modules('traceDiscovery').discoverNewResources({}, remaining, nhi))[0];
+}
+
+test('old stacks retain ordinary discovery without extra calls', async () => {
+    const { handler, state, messages } = fixture({ ENABLE_NHI_DISCOVERY: '' });
     assert.equal((await invoke(handler)).statusCode, 200);
-    assert.equal(state.nhiMarker, undefined);
-    assert.equal(messages.length, 0);
+    assert.equal(messages.length, 1);
+    assert.equal(JSON.parse(messages[0].requestPayload).nhiIdentities, undefined);
+    assert.equal(state.awsCalls.ListAgentActionGroupsCommand, undefined);
 });
 
-test('main handler checkpoints separately and refreshes known agents', async () => {
-    const { handler, state, messages } = fixture({ ENABLE_NHI_DISCOVERY: 'true' });
-    assert.equal(JSON.parse((await invoke(handler)).body).nhi.sent, 1);
-    assert.equal(JSON.parse((await invoke(handler)).body).nhi.sent, 0);
-    state.nhiMarker = '{}';
-    assert.equal(JSON.parse((await invoke(handler)).body).nhi.sent, 1);
+test('one discovery record refreshes in the original manifest with no separate inventory', async () => {
+    const { handler, state, messages } = fixture();
+    await invoke(handler);
+    await invoke(handler);
+    assert.equal(messages.length, 1);
+    const manifest = JSON.parse(state.manifest);
+    assert.ok(manifest.discoveredAgents['agent-A'].nhiRefreshAt);
+    manifest.discoveredAgents['agent-A'].nhiRefreshAt = 1;
+    state.manifest = JSON.stringify(manifest);
+    await invoke(handler);
     assert.equal(messages.length, 2);
     assert.equal(messages[0].publishToGuardrails, false);
+    assert.equal(JSON.parse(messages[0].tag)['discovery-type'], 'METADATA_ONLY');
     assert.equal(JSON.parse(messages[0].requestPayload).nhiIdentities[0].source, role);
     assert.doesNotMatch(JSON.stringify(messages), /PRIVATE/);
+});
+
+test('creator tag, history and owner remain independent', async () => {
+    const { config, state, modules } = fixture({ NHI_CREATOR_HISTORY: 'true' });
+    state.tags = { CreatedBy: 'alice@example.com', Owner: 'Ops' };
+    config.trailClient.send = async () => ({ Events: [
+        { EventName: 'CreateAgentAlias', Resources: [{ ResourceName: agent.agentArn }], Username: 'wrong' },
+        { EventName: 'CreateAgent', Resources: [{ ResourceName: agent.agentArn }], Username: 'deployer', CloudTrailEvent: 'PRIVATE' }
+    ] });
+    const msg = await discover(modules, 'AGENT');
+    const tags = JSON.parse(msg.tag);
+    assert.equal(tags['bedrock-created-by'], 'alice@example.com');
+    assert.equal(tags['bedrock-owner'], 'Ops');
+    assert.equal(tags['bedrock-cloudtrail-creator'], 'deployer');
+    assert.doesNotMatch(JSON.stringify(msg), /PRIVATE/);
 });
 
 test('permission failures preserve harness, allowed tools and provider evidence', async () => {
@@ -60,10 +95,11 @@ test('permission failures preserve harness, allowed tools and provider evidence'
             default: return {};
         }
     };
-    const message = await modules('nhiDiscovery').collect({ type: 'HARNESS', id: 'H' }, () => 200000);
+    const message = await discover(modules, 'HARNESS');
     const payload = JSON.parse(message.requestPayload);
-    assert.equal(payload.nhiIdentities.length, 3);
-    assert.equal(payload.nhiIdentities[2].metadata.scope, 'read');
+    assert.equal(payload.nhiIdentities.length, 2);
+    assert.equal(payload.nhiIdentities[0].metadata.bindings.length, 2);
+    assert.equal(payload.nhiIdentities[1].metadata.scope, 'read');
     assert.equal(payload.gatewayTargets[0].tools, 'GET lookup');
     assert.equal(payload.gatewayTargets[0].selectors, '@lab/maps___lookup');
     assert.match(payload.discoveryWarnings.join(), /AccessDenied/);
@@ -75,9 +111,10 @@ test('standalone runtimes expose their execution role', async () => {
     config.bedrockAgentCoreControlClient.send = async () => ({
         agentRuntimeArn: core + 'runtime/rt', agentRuntimeName: 'demo', roleArn: role
     });
-    const message = await modules('nhiDiscovery').collect({ type: 'RUNTIME', id: 'rt' }, () => 200000);
+    const message = await discover(modules, 'RUNTIME');
     const [row] = JSON.parse(message.requestPayload).nhiIdentities;
-    assert.equal(row.agentType, 'AGENTCORE_RUNTIME');
+    assert.equal(JSON.parse(message.tag).agentType, 'AGENTCORE_RUNTIME');
+    assert.equal(row.agentName, undefined);
     assert.equal(row.source, role);
 });
 
@@ -94,7 +131,6 @@ test('all additional permissions denied still delivers known references through 
     };
     const response = await invoke(handler);
     assert.equal(response.statusCode, 200);
-    assert.equal(JSON.parse(response.body).nhi.partial, 1);
     assert.equal(messages.length, 2);
     const data = messages.map(m => JSON.parse(m.requestPayload)).find(p => p.resourceType === 'HARNESS');
     assert.equal(data.gateways[0].gatewayArn, gatewayArn);
@@ -126,7 +162,7 @@ test('independent target reads preserve summaries and omit Lambda environment ac
             default: return {};
         }
     };
-    const data = JSON.parse((await modules('nhiDiscovery').collect({ type: 'HARNESS', id: 'H' }, () => 200000)).requestPayload);
+    const data = JSON.parse((await discover(modules, 'HARNESS')).requestPayload);
     assert.match(data.discoveryWarnings.join(), /Gateway targets: AccessDenied/);
     assert.equal(data.gatewayTargets[0].target, 'maps');
     assert.equal(data.gatewayTargets[0].authentication, 'Unknown');
@@ -152,7 +188,7 @@ test('remote MCP, static MCP tools and connectors expose only selected fields', 
             default: return {};
         }
     };
-    const message = await modules('nhiDiscovery').collect({ type: 'HARNESS', id: 'H' }, () => 200000);
+    const message = await discover(modules, 'HARNESS');
     assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
     const data = JSON.parse(message.requestPayload);
     assert.equal(data.remoteMcpServers[0].host, 'mcp.notion.com');
@@ -162,38 +198,17 @@ test('remote MCP, static MCP tools and connectors expose only selected fields', 
     assert.equal(data.gatewayTargets[1].tools, 'list');
 });
 
-test('a denied detail read still delivers the listed agent and marks incomplete coverage', async () => {
-    const { config, handler, messages } = fixture({ ENABLE_NHI_DISCOVERY: 'true' });
-    config.bedrockAgentClient.send = async command => {
-        if (command.constructor.name === 'ListAgentsCommand') return { agentSummaries: [agent] };
-        throw awsError('AccessDeniedException');
-    };
-    const response = await invoke(handler);
-    assert.equal(response.statusCode, 200);
-    const data = JSON.parse(messages[0].requestPayload);
-    assert.equal(data.resourceName, agent.agentName);
-    assert.equal(data.nhiIdentities.length, 0);
-    assert.match(data.discoveryWarnings.join(), /Resource details/);
-});
-
-test('denied NHI marker read permits delivery without overwriting unknown state', async () => {
-    const { config, handler, messages, state } = fixture({ ENABLE_NHI_DISCOVERY: 'true' });
-    const send = config.s3Client.send.bind(config.s3Client);
-    config.s3Client.send = async command => {
-        if (command.input.Key?.includes('/nhi/') && command.constructor.name === 'GetObjectCommand') throw awsError('AccessDenied');
-        return send(command);
-    };
-    const result = JSON.parse((await invoke(handler)).body);
-    assert.equal(result.nhi.markerReadError, 'AccessDenied');
-    assert.equal(messages.length, 1);
-    assert.equal(state.nhiMarker, undefined);
-});
-
 test('a credential declaration is independent of authentication and provider', async () => {
     const { modules, config } = fixture({ NHI_SECRET_PREFIX: 'integrations/' });
     const provider = core + 'token-vault/default/apikeycredentialprovider/linear';
     const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:integrations/linear-123456';
     config.bedrockAgentCoreControlClient.send = async command => {
+        if (command.constructor.name === 'GetHarnessCommand') return { harness };
+        if (command.constructor.name === 'GetGatewayCommand') return { gatewayArn };
+        if (command.constructor.name === 'ListGatewayTargetsCommand') return { items: [{ targetId: 't' }] };
+        if (command.constructor.name === 'GetGatewayTargetCommand') return { credentialProviderConfigurations: [
+            { credentialProvider: { apiKeyCredentialProvider: { providerArn: provider } } }
+        ] };
         if (command.constructor.name === 'GetApiKeyCredentialProviderCommand') return {
             apiKeySecretArn: { secretArn: arn }, apiKeySecretSource: 'EXTERNAL'
         };
@@ -213,8 +228,8 @@ test('a credential declaration is independent of authentication and provider', a
         return { ResourcePolicy: JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { AWS: role },
             Action: 'secretsmanager:GetSecretValue', Condition: { StringEquals: { 'aws:PrincipalTag/team': 'PRIVATE' } } }] }) };
     };
-    const message = await modules('nhiDiscovery').collect({ type: 'API_KEY', id: provider, name: 'linear' }, () => 200000);
-    const m = JSON.parse(message.requestPayload).nhiIdentities[0].metadata;
+    const message = await discover(modules);
+    const m = JSON.parse(message.requestPayload).nhiIdentities.find(r => r.source === provider).metadata;
     assert.equal(m.credentialType, 'API_KEY');
     assert.equal(m.declaredCredentialType, 'LinearPersonalToken');
     assert.equal(m.secretOwner, 'Apps');
@@ -223,86 +238,6 @@ test('a credential declaration is independent of authentication and provider', a
     assert.equal(m.declaredExpiry, undefined);
     assert.deepEqual(m.secretPolicy[0].principals, [role]);
     assert.deepEqual(calls, ['DescribeSecretCommand', 'GetResourcePolicyCommand', 'ListSecretVersionIdsCommand', 'ListSecretVersionIdsCommand']);
-    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-});
-
-test('OAuth vendor comes from AWS and a client secret outside scope remains a reference', async () => {
-    const { config, modules } = fixture();
-    const id = core + 'token-vault/default/oauth2credentialprovider/gitlab';
-    config.bedrockAgentCoreControlClient.send = async () => ({
-        credentialProviderVendor: 'GitLab', clientSecretArn: { secretArn: 'arn:aws:secretsmanager:us-east-1:1:secret:external' }
-    });
-    let calls = 0;
-    config.secretsClient.send = async () => { calls++; };
-    const result = await modules('nhiDiscovery').collect({ type: 'OAUTH', id, name: 'gitlab' }, () => 200000);
-    const data = JSON.parse(result.requestPayload).nhiIdentities[0].metadata;
-    assert.equal(data.vendor, 'GitLab');
-    assert.equal(data.credentialType, 'OAUTH');
-    assert.equal(data.inspection, 'Reference only');
-    assert.equal(calls, 0);
-});
-
-test('action groups remain version-specific and only executor policy metadata is sent', async () => {
-    const { config, modules } = fixture();
-    const fn = 'arn:aws:lambda:us-east-1:1:function:test';
-    config.bedrockAgentClient.send = async command => {
-        const { agentVersion } = command.input;
-        switch (command.constructor.name) {
-            case 'GetAgentCommand': return { agent };
-            case 'ListTagsForResourceCommand': return { tags: { OwnerEmail: 'support@example.org' } };
-            case 'ListAgentAliasesCommand': return { agentAliasSummaries: [{ agentAliasName: 'live', routingConfiguration: [{ agentVersion: '1' }] }] };
-            case 'ListAgentVersionsCommand': return { agentVersionSummaries: [{ agentVersion: '1' }] };
-            case 'GetAgentVersionCommand': return { agentVersion: { agentResourceRoleArn: role } };
-            case 'ListAgentActionGroupsCommand': return { actionGroupSummaries: [{ actionGroupId: 'g' }] };
-            case 'GetAgentActionGroupCommand': return { agentActionGroup: {
-                actionGroupExecutor: agentVersion === '1' ? { lambda: fn } : { customControl: 'RETURN_CONTROL' },
-                functionSchema: { functions: [{ name: 'status', description: 'PRIVATE' }] }
-            } };
-        }
-    };
-    config.lambdaClient.send = async command => command.constructor.name === 'ListTagsCommand' ?
-        { Tags: { Owner: 'Ops' } } : { Policy: JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { Service: 'bedrock.amazonaws.com' } }] }) };
-    const m = await modules('nhiDiscovery').collect({ type: 'AGENT', id: 'A' }, () => 200000);
-    const p = JSON.parse(m.requestPayload);
-    assert.equal(p.ownership.owner, 'support@example.org');
-    assert.equal(p.agentVersions[0].actionGroups[0].executor, 'RETURN_CONTROL');
-    assert.deepEqual(p.agentVersions[1].aliases, ['live']);
-    const group = p.agentVersions[1].actionGroups[0];
-    assert.equal(group.functionArn, fn);
-    assert.equal(group.functionOwnership.owner, 'Ops');
-    assert.deepEqual(group.invocationPolicy[0].principals, ['bedrock.amazonaws.com']);
-    assert.doesNotMatch(JSON.stringify(m), /PRIVATE/);
-});
-
-test('optional ECS inspection filters task families and excludes command, environment and secret selectors', async () => {
-    const { config, modules } = fixture({ NHI_TASK_FAMILY: 'tools' });
-    const id = 'arn:aws:ecs:us-east-1:1:task-definition/tools:2';
-    config.ecsClient.send = async command => command.constructor.name === 'ListTaskDefinitionsCommand' ?
-        { taskDefinitionArns: [id, id.replace('tools:', 'tools-other:')] } : {
-            tags: [{ key: 'owner', value: 'Support' }],
-            taskDefinition: { taskRoleArn: role, containerDefinitions: [{ name: 'bridge', command: ['PRIVATE'],
-                environment: [{ name: 'PASSWORD', value: 'PRIVATE' }], secrets: [{ valueFrom: 'arn:aws:secretsmanager:us-east-1:1:secret:tools-123456:PRIVATE::' }] }] }
-        };
-    const inventory = new Map();
-    await modules('nhiMetadata').inventoryResources(inventory, () => 200000, {});
-    assert.equal(inventory.size, 1);
-    const message = await modules('nhiDiscovery').collect([...inventory.values()][0], () => 200000);
-    const p = JSON.parse(message.requestPayload);
-    assert.equal(p.ownership.owner, 'Support');
-    assert.equal(p.nhiIdentities.length, 2);
-    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-});
-
-test('history creator remains separate from model ownership', async () => {
-    const { config, modules } = fixture({ NHI_CREATOR_HISTORY: 'true' });
-    const id = 'arn:aws:bedrock:us-east-1:1:custom-model/demo';
-    config.bedrockClient.send = async () => ({ tags: [{ key: 'Team', value: 'Models' }] });
-    config.trailClient.send = async () => ({ Events: [{ Resources: [{ ResourceName: id }], Username: 'builder',
-        EventName: 'CreateModelCustomizationJob', CloudTrailEvent: 'PRIVATE' }] });
-    const message = await modules('nhiDiscovery').collect({ type: 'CUSTOM_MODEL', id, name: 'demo' }, () => 200000);
-    const p = JSON.parse(message.requestPayload);
-    assert.equal(p.ownership.owner, 'Models');
-    assert.equal(p.creator.principal, 'builder');
     assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
 });
 
@@ -325,7 +260,7 @@ test('role policy links distinguish potential secret access, owner, deny and exc
             default: return {};
         }
     };
-    const m = await modules('nhiDiscovery').collect({ type: 'AGENT', id: 'A' }, () => 200000);
+    const m = await discover(modules, 'AGENT');
     const row = JSON.parse(m.requestPayload).nhiIdentities[0];
     assert.deepEqual(row.owner, { name: 'Ops' });
     assert.equal(row.metadata.policyOwners[0].owner, 'Security');
@@ -333,26 +268,38 @@ test('role policy links distinguish potential secret access, owner, deny and exc
     assert.equal(row.metadata.identityStatements[1].effect, 'Deny');
 });
 
-test('standalone inventory includes paginated providers, gateways and workload identity metadata', async () => {
-    const { config, modules } = fixture();
-    const workloadIdentityArn = core + 'workload-identity-directory/default/workload-identity/demo';
-    config.bedrockAgentCoreControlClient.send = async cmd => {
-        switch (cmd.constructor.name) {
-            case 'ListGatewaysCommand': return { items: [{ name: 'test', gatewayId: 'demo' }] };
-            case 'ListWorkloadIdentitiesCommand': return { workloadIdentities: [{ name: 'demo', workloadIdentityArn }] };
-            case 'ListApiKeyCredentialProvidersCommand': return cmd.input.nextToken ? {
-                credentialProviders: [{ name: 'asana', credentialProviderArn: core + 'token-vault/default/apikeycredentialprovider/asana' }]
-            } : { nextToken: 'page2' };
-            case 'ListTagsForResourceCommand': return { tags: { Owner: 'team' } };
-            default: return {};
+test('CloudTrail denial preserves tagged ownership and action groups without copying function configuration', async () => {
+    const { config, modules, state } = fixture({ NHI_CREATOR_HISTORY: 'true' });
+    state.tags = { OwnerEmail: 'team@example.com' };
+    config.trailClient.send = async () => { throw awsError('AccessDeniedException'); };
+    const send = config.bedrockAgentClient.send;
+    config.bedrockAgentClient.send = async command => {
+        if (command.constructor.name === 'ListAgentActionGroupsCommand') {
+            assert.equal(command.input.agentVersion, 'DRAFT');
+            return { actionGroupSummaries: [{ actionGroupId: 'G' }] };
         }
+        if (command.constructor.name === 'GetAgentActionGroupCommand') return {
+            agentActionGroup: { actionGroupName: 'weather', actionGroupExecutor: { lambda: 'arn:aws:lambda:us-east-1:1:function:weather' },
+                apiSchema: { payload: 'PRIVATE' } }
+        };
+        return send(command);
     };
-    const inventory = new Map();
-    await modules('nhiMetadata').inventoryResources(inventory, () => 200000, {});
-    assert.equal(inventory.size, 3);
-    const m = await modules('nhiDiscovery').collect(inventory.get('WORKLOAD/' + workloadIdentityArn), () => 200000);
-    const row = JSON.parse(m.requestPayload).nhiIdentities[0];
-    assert.equal(row.source, workloadIdentityArn);
-    assert.equal(row.agentName, undefined);
-    assert.equal(row.owner.name, 'team');
+    const message = await discover(modules, 'AGENT');
+    const payload = JSON.parse(message.requestPayload);
+    assert.equal(payload.actionGroups[0].executor, 'Lambda');
+    assert.equal(payload.ownership.owner, 'team@example.com');
+    assert.equal(payload.creator, undefined);
+    assert.match(payload.discoveryWarnings.join(), /Creator history: AccessDenied/);
+    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
+});
+
+test('enrichment failure preserves the original discovery and schedules a retry', async () => {
+    const { modules } = fixture();
+    const entry = { resourceType: 'AGENT', resourceId: 'A', executionRoleArn: role };
+    const message = { requestPayload: '{}', tag: '{}' };
+    const nhi = modules('nhiDiscovery').createNhiEnrichment(() => 200000);
+    await nhi.enrich(message, entry, agent, agent.agentArn, { get Owner() { throw Error('tag failure'); } });
+    assert.deepEqual(message, { requestPayload: '{}', tag: '{}' });
+    assert.equal(nhi.due(entry), false);
+    assert.ok(entry.nhiRefreshAt <= Date.now() + 3600000);
 });

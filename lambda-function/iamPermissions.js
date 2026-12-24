@@ -20,7 +20,7 @@ const {
     GetRoleCommand, ListAttachedRolePoliciesCommand, GetPolicyCommand, GetPolicyVersionCommand,
     ListRolePoliciesCommand, GetRolePolicyCommand
 } = require('@aws-sdk/client-iam');
-const { iamClient } = require('./config');
+const { iamClient, ENABLE_NHI_DISCOVERY } = require('./config');
 
 /**
  * Per-value cap. Tags travel on every message for the life of an agent, so an
@@ -109,11 +109,11 @@ function joinCapped(values, maxChars) {
 function absorbStatements(document, acc, policy) {
     for (const statement of toArray(document?.Statement)) {
         acc.statementCount += 1;
-        const actions = (acc.nhiStatements ? toArray(statement.Action) : [...toArray(statement.Action), ...toArray(statement.NotAction)])
+        const actions = [...toArray(statement.Action), ...toArray(statement.NotAction)]
             .filter((a) => typeof a === 'string');
         const resources = toArray(statement.Resource).filter((r) => typeof r === 'string');
         if (acc.nhiStatements && (statement.NotAction || actions.length > 40 || resources.length > 40)) acc.truncated = true;
-        if (acc.nhiStatements && actions.some(a => /^(secretsmanager:|sts:|ssm:|bedrock-agentcore:|\*$)/i.test(a))) {
+        if (acc.nhiStatements && !statement.NotAction && actions.some(a => /^(secretsmanager:|sts:|ssm:|bedrock-agentcore:|\*$)/i.test(a))) {
             if (acc.nhiStatements.length < 50) {
                 acc.nhiStatements.push({
                     policy, effect: statement.Effect, actions: actions.slice(0, 40), resources: resources.slice(0, 40),
@@ -200,7 +200,8 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
         trustPrincipals: new Set(), trustConditions: new Set(), trustExternalAccounts: new Set(),
         isAdmin: false, trustWildcard: false, statementCount: 0
     };
-    if (prefix === 'iam') acc.nhiStatements = [];
+    if (ENABLE_NHI_DISCOVERY) acc.nhiStatements = [];
+    let roleTags;
     const policyReadErrors = new Set();
     const policyVersions = [];
     const policyTypes = [];
@@ -214,6 +215,7 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
     // Trust policy + boundary + last-used all come from the one GetRole call.
     try {
         const role = (await iamClient.send(new GetRoleCommand({ RoleName: roleName }))).Role || {};
+        roleTags = role.Tags;
         readTrustPolicy(parsePolicyDocument(role.AssumeRolePolicyDocument), acc, roleAccountId);
         permissionsBoundary = role.PermissionsBoundary?.PermissionsBoundaryArn || '';
         lastUsed = role.RoleLastUsed?.LastUsedDate ? new Date(role.RoleLastUsed.LastUsedDate).toISOString() : '';
@@ -270,10 +272,6 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
     }
 
     const tags = {
-        ...(prefix === 'iam' ? {
-            managedPolicyArns: attachedArns, inlinePolicyNames: inlineNames, identityStatements: acc.nhiStatements,
-            statementsTruncated: Boolean(acc.truncated), policyReadErrors: [...policyReadErrors]
-        } : {}),
         [`${prefix}-role-policies`]: joinCapped(attachedNames, MAX_FIELD_CHARS),
         [`${prefix}-role-policy-versions`]: joinCapped(policyVersions, MAX_FIELD_CHARS),
         [`${prefix}-role-policy-types`]: joinCapped(policyTypes, MAX_FIELD_CHARS),
@@ -298,6 +296,10 @@ async function getRoleSecurityProfile(executionRoleArn, prefix) {
         [`${prefix}-role-last-used`]: lastUsed
     };
 
+    if (ENABLE_NHI_DISCOVERY) Object.defineProperty(tags, 'nhi', { value: {
+        roleTags, managedPolicyArns: attachedArns, identityStatements: acc.nhiStatements,
+        statementsTruncated: Boolean(acc.truncated), policyReadErrors: [...policyReadErrors]
+    } });
     return cacheSet(cacheKey, tags);
 }
 
