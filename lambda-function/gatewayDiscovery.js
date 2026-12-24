@@ -234,14 +234,14 @@ function gatewayHostFromUrl(gatewayUrl, gatewayId) {
  * the gateway equivalent of the metadata agents and harnesses already ship. Every
  * lookup is best-effort: a missing permission costs one attribute, not the profile.
  */
-async function buildGatewayProfile(gateway, { harnessMap = {} } = {}) {
+async function buildGatewayProfile(gateway, { harnessMap = {}, useCache = true } = {}) {
     const gatewayId = gateway.gatewayId;
     const host = gatewayHostFromUrl(gateway.gatewayUrl, gatewayId);
 
     const [awsTags, rolePolicies, targets] = await Promise.all([
         getGatewayTags(gateway.gatewayArn),
         getGatewayRolePolicies(gateway.roleArn),
-        listGatewayTargets(gatewayId)
+        listGatewayTargets(gatewayId, { useCache })
     ]);
 
     // Backend endpoints are the most security-relevant thing about a gateway: they

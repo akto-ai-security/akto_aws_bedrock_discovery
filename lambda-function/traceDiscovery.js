@@ -489,6 +489,7 @@ async function discoverNewResources(discoveredAgents, timeLeft, nhi) {
         }
     }
 
+    if (nhi?.discoverGateways) await nhi.discoverGateways(discoveredAgents, messages);
     return messages;
 }
 

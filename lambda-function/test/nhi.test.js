@@ -81,7 +81,7 @@ test('permission failures preserve harness, allowed tools and provider evidence'
     config.bedrockAgentCoreControlClient.send = async command => {
         switch (command.constructor.name) {
             case 'GetHarnessCommand': return { harness };
-            case 'GetGatewayCommand': return { gatewayArn, roleArn: role };
+            case 'GetGatewayCommand': return { gatewayArn, roleArn: role, protocolType: 'MCP', gatewayUrl: 'https://demo.example/mcp' };
             case 'ListGatewayTargetsCommand': return { items: [{ targetId: 't' }] };
             case 'GetGatewayTargetCommand': return {
                 name: 'maps', targetConfiguration: { mcp: { openApiSchema: {
@@ -99,6 +99,8 @@ test('permission failures preserve harness, allowed tools and provider evidence'
     const payload = JSON.parse(message.requestPayload);
     assert.equal(payload.nhiIdentities.length, 2);
     assert.equal(payload.nhiIdentities[0].metadata.bindings.length, 2);
+    assert.equal(payload.nhiIdentities[1].usedFor, 'MCP_SERVER');
+    assert.equal(payload.nhiIdentities[1].mcpServerHost, 'demo.example');
     assert.equal(payload.nhiIdentities[1].metadata.scope, 'read');
     assert.equal(payload.gatewayTargets[0].tools, 'GET lookup');
     assert.equal(payload.gatewayTargets[0].selectors, '@lab/maps___lookup');
@@ -302,4 +304,114 @@ test('enrichment failure preserves the original discovery and schedules a retry'
     assert.deepEqual(message, { requestPayload: '{}', tag: '{}' });
     assert.equal(nhi.due(entry), false);
     assert.ok(entry.nhiRefreshAt <= Date.now() + 3600000);
+});
+
+test('MCP gateway discovery includes standalone identities and avoids duplicating harness credentials', async () => {
+    const { config, modules } = fixture();
+    const remaining = () => 200000;
+    const entries = {};
+    const discoverAll = () => modules('traceDiscovery').discoverNewResources(entries, remaining, modules('nhiDiscovery').createNhiEnrichment(remaining));
+    config.bedrockAgentCoreControlClient.send = async command => {
+        const id = command.input.gatewayIdentifier;
+        switch (command.constructor.name) {
+            case 'ListHarnessesCommand': return { harnesses: [harness] };
+            case 'GetHarnessCommand': return { harness };
+            case 'ListGatewaysCommand': return { items: [{ gatewayId: 'demo' }, { gatewayId: 'standalone' }, {gatewayId: 'http'}] };
+            case 'GetGatewayCommand': return { gatewayId: id, gatewayArn: core + 'gateway/' + id, name: id,
+                protocolType: id === 'http' ? undefined : 'MCP', gatewayUrl: 'https://' + id + '.example/mcp', roleArn: role };
+            default: return {};
+        }
+    };
+    const records = await discoverAll();
+    assert.equal(records.length, 4);
+    assert.equal(JSON.parse(records[3].tag)['mcp-server'], undefined);
+    assert.equal(JSON.parse(records[3].requestPayload).nhiIdentities[0].usedFor, 'AI_AGENT');
+    assert.equal(JSON.parse(records[1].tag)['mcp-server'], 'MCP Server');
+    assert.equal(JSON.parse(records[1].requestPayload).nhiIdentities, undefined);
+    const independent = JSON.parse(records[2].requestPayload);
+    assert.equal(independent.nhiIdentities.length, 1);
+    assert.equal(independent.nhiIdentities[0].mcpServerHost, 'standalone.example');
+    assert.equal((await discoverAll()).length, 0);
+});
+
+test('only explicitly allowed provider secrets yield an expiry and never expose token material', async () => {
+    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:demo-123456';
+    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: arn });
+    const inspect = modules('nhiMetadata').inspectExpiry;
+    const run = (_, f) => f();
+    const encoded = data => Buffer.from(JSON.stringify(data)).toString('base64url');
+    const jwt = [encoded({ alg: 'RS256' }), encoded({ exp: 1800000000, sub: 'PRIVATE' }), 'signature'].join('.');
+    let value = jwt;
+    let reads = 0;
+    config.secretsClient.send = async command => {
+        reads++;
+        assert.equal(command.constructor.name, 'GetSecretValueCommand');
+        assert.deepEqual(command.input, { SecretId: arn, VersionStage: 'AWSCURRENT' });
+        return { SecretString: value };
+    };
+    assert.deepEqual(await inspect(arn + 'x', run), {});
+    assert.equal(reads, 0);
+    for (const input of [jwt, JSON.stringify({ apiKey: jwt }), JSON.stringify({ access_token: jwt })]) {
+        value = input;
+        assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1800000000, expirySource: 'JWT exp (unverified)' });
+    }
+    value = JSON.stringify({ expires_at: 1890000000, access_token: 'PRIVATE' });
+    assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
+    for (const input of ['opaque', '{broken', 'a.b.c', '{"expires_at": "PRIVATE"}', undefined]) {
+        value = input;
+        assert.deepEqual(await inspect(arn, run), { expirySource: 'No embedded expiry' });
+    }
+});
+
+test('Bedrock IAM inventory pages, masks identifiers, preserves expiry and separates general AWS keys', async () => {
+    const { modules, config } = fixture();
+    const arn = 'arn:aws:iam::1:user/team/demo';
+    const key = { UserName: 'demo', ServiceName: 'bedrock.amazonaws.com', Status: 'Expired',
+        ServiceSpecificCredentialId: 'PRIVATE1234', ExpirationDate: new Date('2026-01-01T00:00:00Z') };
+    config.iamClient.send = async command => {
+        switch (command.constructor.name) {
+            case 'ListServiceSpecificCredentialsCommand':
+                assert.equal(command.input.AllUsers, true);
+                assert.equal(command.input.ServiceName, key.ServiceName);
+                return command.input.Marker ? { ServiceSpecificCredentials: [key] } :
+                    { IsTruncated: true, Marker: 'next', ServiceSpecificCredentials: [{ ...key, ServiceName: 'other' }] };
+            case 'GetUserCommand': return { User: { Arn: arn, UserName: 'demo', UserId: 'id', Tags: [{Key:'Team',Value:'Apps'}] } };
+            case 'ListAccessKeysCommand': return { AccessKeyMetadata: [{ UserName: 'demo', Status: 'Active', AccessKeyId: 'PRIVATE2234' }] };
+            case 'GetAccessKeyLastUsedCommand': return { AccessKeyLastUsed: { ServiceName: 's3' } };
+            default: throw Error('Unexpected IAM call');
+        }
+    };
+    const messages = [], entries = {};
+    const nhi = modules('nhiDiscovery').createNhiEnrichment(() => 200000);
+    await nhi.discoverUsers(entries, messages);
+    await nhi.discoverUsers(entries, messages);
+    assert.equal(messages.length, 1);
+    assert.doesNotMatch(JSON.stringify(messages), /PRIVATE/);
+    assert.equal(JSON.parse(messages[0].tag)['bedrock-identity-arn'], arn);
+    const data = JSON.parse(messages[0].requestPayload);
+    assert.equal(data.resourceType, 'IAM_USER');
+    assert.equal(data.executionRoleArn, undefined);
+    assert.equal(data.ownership.owner, 'Apps');
+    assert.deepEqual(data.nhiIdentities.map(i => i.identityType), ['IAM user','Bedrock API key','IAM access key']);
+    assert.equal(data.nhiIdentities[1].metadata.credentialExpiry, key.ExpirationDate.toISOString());
+    assert.equal(data.nhiIdentities[1].metadata.keyIdSuffix, '1234');
+    assert.equal(data.nhiIdentities[2].metadata.lastUsedService, 's3');
+});
+
+test('only observed same-account IAM users survive a denied Bedrock key list', async () => {
+    const { modules, config } = fixture();
+    const arn = 'arn:aws:iam::1:user/demo';
+    config.iamClient.send = async command => {
+        if (command.constructor.name === 'GetUserCommand') return { User: { Arn: arn, UserName: 'demo', UserId: 'id' } };
+        throw awsError('AccessDeniedException');
+    };
+    const caller = { resourceType: 'SERVICE_AGENT', callerKind: 'IAM_USER', resourceName: 'demo', callerArn: arn };
+    const messages = [];
+    await modules('nhiDiscovery').createNhiEnrichment(() => 200000).discoverUsers({
+        caller, other: { ...caller, resourceName: 'foreign', callerArn: 'arn:aws:iam::2:user/foreign' }
+    }, messages);
+    assert.equal(messages.length, 1);
+    const data = JSON.parse(messages[0].requestPayload);
+    assert.equal(data.nhiIdentities[0].metadata.evidence, 'Bedrock invocation log');
+    assert.match(data.discoveryWarnings.join(), /AccessDenied/);
 });

@@ -190,7 +190,7 @@ async function createStandardMessage(pair) {
         // policy lookup rather than a call to the wrong API.
         const roleName = pair.botName;
         const callerRoleArn = `arn:aws:iam::${pair.accountId || AWS_ACCOUNT_ID}:role/${roleName}`;
-        agentTags = await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
+        agentTags = pair.callerKind === 'IAM_USER' ? {} : await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
             'bedrock-execution-role-arn': callerRoleArn,
             'bedrock-execution-role': roleName,
             // An IAM_USER caller has no role to profile; only a role is readable here,
@@ -200,7 +200,7 @@ async function createStandardMessage(pair) {
         }));
         awsMetadata = {
             model: pair.modelId,
-            'bedrock-execution-role': roleName,
+            'bedrock-execution-role': pair.callerKind === 'IAM_USER' ? '' : roleName,
             traceData: pair.traceData || {}
         };
     }
@@ -228,7 +228,7 @@ function buildServiceAgentDiscoveryMessage(resource, logEntry) {
         description: `Direct model caller (${resource.callerKind || 'UNKNOWN'})`,
         agentStatus: 'ACTIVE',
         foundationModel: logEntry.modelId || 'unknown-model',
-        agentResourceRoleArn: `arn:aws:iam::${AWS_ACCOUNT_ID}:role/${resource.callerName}`,
+        agentResourceRoleArn: resource.callerKind === 'IAM_USER' ? undefined : `arn:aws:iam::${AWS_ACCOUNT_ID}:role/${resource.callerName}`,
         createdAt: logEntry.timestamp,
         updatedAt: logEntry.timestamp,
         arn: logEntry.identity?.arn || ''
@@ -300,6 +300,7 @@ async function discoverAllNewAgents(discoveredAgents, timeLeft, nhi) {
         }
     }
 
+    if (nhi?.discoverUsers) await nhi.discoverUsers(discoveredAgents, messages);
     return messages;
 }
 

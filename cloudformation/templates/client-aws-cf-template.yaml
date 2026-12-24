@@ -61,19 +61,26 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Collect IAM and credential reference metadata for discovered agents and their linked gateways.
+    Description: Collect IAM and credential metadata for agents, gateways and Bedrock IAM callers. Includes account-wide service credential listing.
 
   NhiSecretPrefix:
     Type: String
     Default: ''
     AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
     Description: Optional customer secret name prefix for metadata on linked secrets. Leave blank for AgentCore-managed secrets only.
+  NhiExpirySecretArns:
+    Type: String
+    Default: ''
+    MaxLength: 1500
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6}(,arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6})*$'
+    Description: Optional comma-separated full secret ARNs. Grants the discovery Lambda plaintext read access to current values for local expiry inspection of linked API key providers. Leave empty to disable.
   NhiCreatorHistory:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
     Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
+  NhiExpiryEnabled: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiExpirySecretArns, '']]]
   NhiCustomerSecrets: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiSecretPrefix, '']]]
   NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
   NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
@@ -150,6 +157,12 @@ Resources:
                   Action: [lambda:GetPolicy, lambda:ListTags]
                   Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
                 - Effect: Allow
+                  Action: iam:ListServiceSpecificCredentials
+                  Resource: '*'
+                - Effect: Allow
+                  Action: [iam:GetUser, iam:ListAccessKeys, iam:GetAccessKeyLastUsed]
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:user/*'
+                - Effect: Allow
                   Action: iam:ListPolicyTags
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
                 - !If
@@ -160,6 +173,17 @@ Resources:
                     Condition:
                       StringEquals:
                         aws:RequestedRegion: !Ref AWS::Region
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiExpiryEnabled
+                  - Effect: Allow
+                    Action: secretsmanager:GetSecretValue
+                    Resource: !Split [',', !Ref NhiExpirySecretArns]
+                    Condition:
+                      StringEquals:
+                        aws:ResourceAccount: !Ref AWS::AccountId
+                        aws:RequestedRegion: !Ref AWS::Region
+                        secretsmanager:VersionStage: AWSCURRENT
                   - !Ref AWS::NoValue
                 - !If
                   - NhiCustomerSecrets
@@ -259,6 +283,7 @@ Resources:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
           ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
+          NHI_EXPIRY_SECRET_ARNS: !If [NhiExpiryEnabled, !Ref NhiExpirySecretArns, '']
           NHI_SECRET_PREFIX: !If [NhiCustomerSecrets, !Ref NhiSecretPrefix, '']
           NHI_CREATOR_HISTORY: !If [NhiHistory, 'true', 'false']
           LOGS_BUCKET_NAME: !Ref LogsBucketName

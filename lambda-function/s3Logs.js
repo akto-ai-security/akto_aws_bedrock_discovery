@@ -534,6 +534,9 @@ async function processBedrockLogEntry(logEntry, discoveredAgents) {
                         discoveredAt: new Date().toISOString()
                     };
                 }
+                if (resource.callerKind === 'IAM_USER' && discoveredAgents?.[serviceAgentKey]?.callerKind === 'IAM_USER') {
+                    discoveredAgents[serviceAgentKey].callerArn = logEntry.identity?.arn;
+                }
             } else if (resource.type === 'HARNESS') {
                 pair.harnessId = resource.harnessId;
                 pair.harnessName = resource.harnessName;

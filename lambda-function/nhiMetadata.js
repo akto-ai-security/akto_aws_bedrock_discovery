@@ -3,10 +3,10 @@ const { GetResourcePolicyCommand: CorePolicy } = require('@aws-sdk/client-bedroc
 const { LookupEventsCommand } = require('@aws-sdk/client-cloudtrail');
 const { GetPolicyCommand, ListTagsCommand } = require('@aws-sdk/client-lambda');
 const { ListPolicyTagsCommand } = require('@aws-sdk/client-iam');
-const { GetResourcePolicyCommand, DescribeSecretCommand, ListSecretVersionIdsCommand } = require('@aws-sdk/client-secrets-manager');
+const { GetResourcePolicyCommand, GetSecretValueCommand, DescribeSecretCommand, ListSecretVersionIdsCommand } = require('@aws-sdk/client-secrets-manager');
 const { parsePolicyDocument, toArray } = require('./iamPermissions');
 const { listAllPages } = require('./traceDiscovery');
-const { AWS_ACCOUNT_ID, AWS_REGION, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
+const { AWS_ACCOUNT_ID, AWS_REGION, NHI_EXPIRY_SECRET_ARNS, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
     bedrockAgentClient, bedrockAgentCoreControlClient: core, iamClient, lambdaClient,
     secretsClient, trailClient } = require('./config');
 
@@ -62,6 +62,30 @@ async function creator(arn, type, optional) {
             if (principal) return { principal, eventName, time: event.EventTime };
         }
     }
+}
+
+async function inspectExpiry(arn, optional) {
+    if (!arn?.startsWith(secretBase) || !NHI_EXPIRY_SECRET_ARNS.has(arn)) return {};
+    return optional('Token expiry', async () => {
+        const { SecretString } = await secretsClient.send(new GetSecretValueCommand({ SecretId: arn, VersionStage: 'AWSCURRENT' }));
+        const unavailable = { expirySource: 'No embedded expiry' };
+        if (!SecretString) return unavailable;
+        try {
+            const data = SecretString.trimStart().startsWith('{') ? JSON.parse(SecretString) : {};
+            const valid = value => Number.isSafeInteger(value) && value > 0 && value <= 253402300799;
+            if (valid(data.expires_at)) return { accessTokenExpiresAt: data.expires_at, expirySource: 'Secret expires_at' };
+            const token = data.access_token ?? data.apiKey ?? data.api_key ?? SecretString;
+            if (typeof token !== 'string') return unavailable;
+            const parts = token.split('.');
+            if (parts.length !== 3 || !parts.every(part => /^[A-Za-z0-9_-]+$/.test(part))) return unavailable;
+            const decode = part => JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+            if (typeof decode(parts[0])?.alg !== 'string') return unavailable;
+            const exp = decode(parts[1])?.exp;
+            return valid(exp) ? { accessTokenExpiresAt: exp, expirySource: 'JWT exp (unverified)' } : unavailable;
+        } catch {
+            return unavailable;
+        }
+    });
 }
 
 async function secretMetadata(arn, optional) {
@@ -153,4 +177,4 @@ async function resourcePolicy(resourceArn, optional) {
     return policySummary(result.policy);
 }
 
-module.exports = { ownership, creator, actionInventory, managedPolicies, secretMetadata, resourcePolicy, lambdaMetadata };
+module.exports = { ownership, creator, actionInventory, managedPolicies, inspectExpiry, secretMetadata, resourcePolicy, lambdaMetadata };
