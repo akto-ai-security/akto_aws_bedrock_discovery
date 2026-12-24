@@ -8,9 +8,8 @@
  * traceParser.js), so this pipeline is wired up independently in index.js.
  */
 const { ListHarnessesCommand, GetHarnessCommand, ListAgentRuntimesCommand, GetAgentRuntimeCommand, ListTagsForResourceCommand: BedrockCoreListTagsCommand } = require('@aws-sdk/client-bedrock-agentcore-control');
-const { ListAttachedRolePoliciesCommand } = require('@aws-sdk/client-iam');
 const { getRoleSecurityProfile } = require('./iamPermissions');
-const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, bedrockAgentCoreControlClient, iamClient } = require('./config');
+const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, bedrockAgentCoreControlClient } = require('./config');
 const { buildAgentMessage } = require('./traceMessageBuilder');
 
 const harnessNameCache = {};       // role suffix -> harness name

@@ -132,8 +132,6 @@ Resources:
                   Resource: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
                 - Effect: Allow
                   Action:
-                    - bedrock-agentcore:ListApiKeyCredentialProviders
-                    - bedrock-agentcore:ListOauth2CredentialProviders
                     - bedrock-agentcore:GetApiKeyCredentialProvider
                     - bedrock-agentcore:GetOauth2CredentialProvider
                   Resource:
@@ -153,7 +151,7 @@ Resources:
                     StringEquals:
                       aws:RequestedRegion: !Ref AWS::Region
                 - Effect: Allow
-                  Action: [bedrock-agentcore:ListWorkloadIdentities, bedrock-agentcore:GetWorkloadIdentity]
+                  Action: bedrock-agentcore:GetWorkloadIdentity
                   Resource:
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
                     - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*'

@@ -10,9 +10,8 @@
  * 'AGENT'.
  */
 const { GetAgentCommand, ListAgentsCommand, ListTagsForResourceCommand: BedrockAgentListTagsCommand } = require('@aws-sdk/client-bedrock-agent');
-const { ListAttachedRolePoliciesCommand } = require('@aws-sdk/client-iam');
 const { getRoleSecurityProfile } = require('./iamPermissions');
-const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, INGEST_SERVICE_AGENT_TRAFFIC, bedrockAgentClient, iamClient } = require('./config');
+const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, INGEST_SERVICE_AGENT_TRAFFIC, bedrockAgentClient } = require('./config');
 const { buildAgentMessage } = require('./messageBuilder');
 
 const agentNameCache = {};
@@ -182,25 +181,19 @@ async function createStandardMessage(pair) {
             traceData: pair.traceData || {}
         };
     } else if (pair.logType === 'SERVICE_AGENT') {
-        // There's no Bedrock Agent resource to query here (GetAgent/ListTagsForResource
-        // would just fail), but the caller's own IAM role is real — its attached
-        // policies are fetched directly, giving this the same execution-role/policy tag
-        // shape a real agent's role enrichment produces. Only IAM roles have policies
-        // fetchable this way; an IAM_USER caller gets the execution-role name with no
-        // policy lookup rather than a call to the wrong API.
-        const roleName = pair.botName;
-        const callerRoleArn = `arn:aws:iam::${pair.accountId || AWS_ACCOUNT_ID}:role/${roleName}`;
-        agentTags = pair.callerKind === 'IAM_USER' ? {} : await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
-            'bedrock-execution-role-arn': callerRoleArn,
-            'bedrock-execution-role': roleName,
-            // An IAM_USER caller has no role to profile; only a role is readable here,
-            // and the profile supplies bedrock-role-policies for the IAM_ROLE case.
-            'bedrock-role-policies': '',
-            ...(pair.callerKind === 'IAM_ROLE' ? await getRoleSecurityProfile(callerRoleArn, 'bedrock') : {})
-        }));
+        const roleName = pair.callerKind === 'IAM_USER' ? '' : pair.botName;
+        if (roleName) {
+            const callerRoleArn = `arn:aws:iam::${pair.accountId || AWS_ACCOUNT_ID}:role/${roleName}`;
+            agentTags = await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
+                'bedrock-execution-role-arn': callerRoleArn,
+                'bedrock-execution-role': roleName,
+                'bedrock-role-policies': '',
+                ...(pair.callerKind === 'IAM_ROLE' ? await getRoleSecurityProfile(callerRoleArn, 'bedrock') : {})
+            }));
+        }
         awsMetadata = {
             model: pair.modelId,
-            'bedrock-execution-role': pair.callerKind === 'IAM_USER' ? '' : roleName,
+            'bedrock-execution-role': roleName,
             traceData: pair.traceData || {}
         };
     }
