@@ -300,7 +300,6 @@ async function discoverAllNewAgents(discoveredAgents, timeLeft, nhi) {
         }
     }
 
-    if (nhi?.discoverUsers) await nhi.discoverUsers(discoveredAgents, messages);
     return messages;
 }
 

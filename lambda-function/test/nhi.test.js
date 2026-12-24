@@ -306,7 +306,7 @@ test('enrichment failure preserves the original discovery and schedules a retry'
     assert.ok(entry.nhiRefreshAt <= Date.now() + 3600000);
 });
 
-test('MCP gateway discovery includes standalone identities and avoids duplicating harness credentials', async () => {
+test('gateway discovery keeps standalone assets and enriches only the linked harness', async () => {
     const { config, modules } = fixture();
     const remaining = () => 200000;
     const entries = {};
@@ -325,12 +325,12 @@ test('MCP gateway discovery includes standalone identities and avoids duplicatin
     const records = await discoverAll();
     assert.equal(records.length, 4);
     assert.equal(JSON.parse(records[3].tag)['mcp-server'], undefined);
-    assert.equal(JSON.parse(records[3].requestPayload).nhiIdentities[0].usedFor, 'AI_AGENT');
+    assert.equal(JSON.parse(records[3].requestPayload).nhiIdentities, undefined);
     assert.equal(JSON.parse(records[1].tag)['mcp-server'], 'MCP Server');
     assert.equal(JSON.parse(records[1].requestPayload).nhiIdentities, undefined);
     const independent = JSON.parse(records[2].requestPayload);
-    assert.equal(independent.nhiIdentities.length, 1);
-    assert.equal(independent.nhiIdentities[0].mcpServerHost, 'standalone.example');
+    assert.equal(independent.nhiIdentities, undefined);
+    assert.ok(JSON.parse(records[0].requestPayload).nhiIdentities.some(row => row.mcpServerHost === 'demo.example'));
     assert.equal((await discoverAll()).length, 0);
 });
 
@@ -380,55 +380,26 @@ test('only explicitly allowed provider secrets yield an expiry and never expose 
     }
 });
 
-test('Bedrock IAM inventory pages, masks identifiers, preserves expiry and separates general AWS keys', async () => {
-    const { modules, config } = fixture();
-    const arn = 'arn:aws:iam::1:user/team/demo';
-    const key = { UserName: 'demo', ServiceName: 'bedrock.amazonaws.com', Status: 'Expired',
-        ServiceSpecificCredentialId: 'PRIVATE1234', ExpirationDate: new Date('2026-01-01T00:00:00Z') };
-    config.iamClient.send = async command => {
-        switch (command.constructor.name) {
-            case 'ListServiceSpecificCredentialsCommand':
-                assert.equal(command.input.AllUsers, true);
-                assert.equal(command.input.ServiceName, key.ServiceName);
-                return command.input.Marker ? { ServiceSpecificCredentials: [key] } :
-                    { IsTruncated: true, Marker: 'next', ServiceSpecificCredentials: [{ ...key, ServiceName: 'other' }] };
-            case 'GetUserCommand': return { User: { Arn: arn, UserName: 'demo', UserId: 'id', Tags: [{Key:'Team',Value:'Apps'}] } };
-            case 'ListAccessKeysCommand': return { AccessKeyMetadata: [{ UserName: 'demo', Status: 'Active', AccessKeyId: 'PRIVATE2234' }] };
-            case 'GetAccessKeyLastUsedCommand': return { AccessKeyLastUsed: { ServiceName: 's3' } };
-            default: throw Error('Unexpected IAM call');
-        }
-    };
-    const messages = [], entries = {};
-    const nhi = modules('nhiDiscovery').createNhiEnrichment(() => 200000);
-    await nhi.discoverUsers(entries, messages);
-    await nhi.discoverUsers(entries, messages);
-    assert.equal(messages.length, 1);
-    assert.doesNotMatch(JSON.stringify(messages), /PRIVATE/);
-    assert.equal(JSON.parse(messages[0].tag)['bedrock-identity-arn'], arn);
-    const data = JSON.parse(messages[0].requestPayload);
-    assert.equal(data.resourceType, 'IAM_USER');
-    assert.equal(data.executionRoleArn, undefined);
-    assert.equal(data.ownership.owner, 'Apps');
-    assert.deepEqual(data.nhiIdentities.map(i => i.identityType), ['IAM user','Bedrock API key','IAM access key']);
-    assert.equal(data.nhiIdentities[1].metadata.credentialExpiry, key.ExpirationDate.toISOString());
-    assert.equal(data.nhiIdentities[1].metadata.keyIdSuffix, '1234');
-    assert.equal(data.nhiIdentities[2].metadata.lastUsedService, 's3');
+test('only Bedrock agents get NHI records even with IAM callers in the manifest', async () => {
+    const { modules, state } = fixture();
+    const remaining = () => 200000;
+    const entries = { caller: { resourceType: 'SERVICE_AGENT', callerKind: 'IAM_USER', resourceName: 'demo',
+        callerArn: 'arn:aws:iam::1:user/demo' } };
+    const records = await modules('discovery').discoverAllNewAgents(entries, remaining,
+        modules('nhiDiscovery').createNhiEnrichment(remaining));
+    assert.equal(records.length, 1);
+    assert.equal(JSON.parse(records[0].requestPayload).nhiIdentities[0].source, role);
+    for (const name of ['ListServiceSpecificCredentialsCommand', 'GetUserCommand', 'ListAccessKeysCommand', 'GetAccessKeyLastUsedCommand']) {
+        assert.equal(state.awsCalls[name], undefined);
+    }
 });
 
-test('only observed same-account IAM users survive a denied Bedrock key list', async () => {
-    const { modules, config } = fixture();
-    const arn = 'arn:aws:iam::1:user/demo';
-    config.iamClient.send = async command => {
-        if (command.constructor.name === 'GetUserCommand') return { User: { Arn: arn, UserName: 'demo', UserId: 'id' } };
-        throw awsError('AccessDeniedException');
-    };
-    const caller = { resourceType: 'SERVICE_AGENT', callerKind: 'IAM_USER', resourceName: 'demo', callerArn: arn };
-    const messages = [];
-    await modules('nhiDiscovery').createNhiEnrichment(() => 200000).discoverUsers({
-        caller, other: { ...caller, resourceName: 'foreign', callerArn: 'arn:aws:iam::2:user/foreign' }
-    }, messages);
-    assert.equal(messages.length, 1);
-    const data = JSON.parse(messages[0].requestPayload);
-    assert.equal(data.nhiIdentities[0].metadata.evidence, 'Bedrock invocation log');
-    assert.match(data.discoveryWarnings.join(), /AccessDenied/);
+test('standalone resources never receive NHI enrichment', async () => {
+    const { modules } = fixture();
+    const nhi = modules('nhiDiscovery').createNhiEnrichment(() => 200000);
+    for (const resourceType of ['IAM_USER', 'SERVICE_AGENT', 'GATEWAY']) {
+        const message = { requestPayload: '{}', tag: '{}' };
+        await nhi.enrich(message, { resourceType }, {}, gatewayArn, {});
+        assert.equal(message.requestPayload, '{}');
+    }
 });

@@ -61,7 +61,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Collect IAM and credential metadata for agents, gateways and Bedrock IAM callers. Includes account-wide service credential listing.
+    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials. No standalone IAM inventory is sent. The role retains IAM credential listing permissions.
 
   NhiSecretPrefix:
     Type: String
