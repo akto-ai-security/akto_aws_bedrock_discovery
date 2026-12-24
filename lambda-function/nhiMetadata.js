@@ -65,15 +65,28 @@ async function creator(arn, type, optional) {
 }
 
 async function inspectExpiry(arn, optional) {
-    if (!arn?.startsWith(secretBase) || !(NHI_EXPIRY_SECRET_ARNS.has('ALL') || NHI_EXPIRY_SECRET_ARNS.has(arn))) return {};
-    return optional('Token expiry', async () => {
-        const { SecretString } = await secretsClient.send(new GetSecretValueCommand({ SecretId: arn, VersionStage: 'AWSCURRENT' }));
+    if (!arn) return { expirySource: 'No secret reference' };
+    if (!arn.startsWith(secretBase)) return { expirySource: 'External secret' };
+    if (!NHI_EXPIRY_SECRET_ARNS.has('ALL') && !NHI_EXPIRY_SECRET_ARNS.has(arn)) return { expirySource: 'Inspection disabled' };
+    const result = await optional('Token expiry', async () => {
+        let secret;
+        try {
+            secret = await secretsClient.send(new GetSecretValueCommand({ SecretId: arn, VersionStage: 'AWSCURRENT' }));
+        } catch (error) {
+            if (['AccessDeniedException', 'AccessDenied'].includes(error.name)) return { expirySource: 'Access denied' };
+            if (error.name === 'ResourceNotFoundException') return { expirySource: 'Current secret unavailable' };
+            throw error;
+        }
+        const { SecretString } = secret;
         const unavailable = { expirySource: 'No embedded expiry' };
-        if (!SecretString) return unavailable;
+        if (!SecretString) return { expirySource: 'Unsupported secret format' };
         try {
             const data = SecretString.trimStart().startsWith('{') ? JSON.parse(SecretString) : {};
             const valid = value => Number.isSafeInteger(value) && value > 0 && value <= 253402300799;
-            if (valid(data.expires_at)) return { accessTokenExpiresAt: data.expires_at, expirySource: 'Secret expires_at' };
+            const raw = data.expires_at;
+            const epoch = typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:\d{2})$/.test(raw)
+                ? Math.floor(Date.parse(raw) / 1000) : typeof raw === 'string' && /^\d{1,12}$/.test(raw) ? Number(raw) : raw;
+            if (valid(epoch)) return { accessTokenExpiresAt: epoch, expirySource: 'Secret expires_at' };
             const token = data.access_token ?? data.apiKey ?? data.api_key ?? SecretString;
             if (typeof token !== 'string') return unavailable;
             const parts = token.split('.');
@@ -86,6 +99,7 @@ async function inspectExpiry(arn, optional) {
             return unavailable;
         }
     });
+    return result.expirySource ? result : { expirySource: 'Inspection incomplete' };
 }
 
 async function secretMetadata(arn, optional) {

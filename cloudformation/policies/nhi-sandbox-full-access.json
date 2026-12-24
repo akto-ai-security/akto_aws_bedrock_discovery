@@ -1,0 +1,73 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Standalone sandbox policy for review. Grants administrative access including IAM. No attachments are created.",
+  "Parameters": {
+    "SandboxAccountId": {
+      "Type": "String",
+      "AllowedPattern": "[0-9]{12}",
+      "Description": "Enter the ID of the isolated sandbox account."
+    }
+  },
+  "Conditions": {
+    "InSandbox": {
+      "Fn::Equals": [
+        {
+          "Ref": "SandboxAccountId"
+        },
+        {
+          "Ref": "AWS::AccountId"
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "NhiSandboxFullAccess": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Condition": "InSandbox",
+      "Properties": {
+        "Description": "Sandbox only. Grants full IAM, Secrets Manager, Bedrock, AgentCore and Lambda administration.",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "SandboxOnlyFullServiceAdministration",
+              "Effect": "Allow",
+              "Action": [
+                "iam:*",
+                "secretsmanager:*",
+                "bedrock:*",
+                "bedrock-agentcore:*",
+                "lambda:*"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:PrincipalAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            },
+            {
+              "Sid": "SandboxDiscoveryEvidence",
+              "Effect": "Allow",
+              "Action": [
+                "cloudtrail:LookupEvents",
+                "logs:DescribeLogGroups",
+                "logs:FilterLogEvents"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:PrincipalAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

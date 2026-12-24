@@ -102,6 +102,7 @@ test('permission failures preserve harness, allowed tools and provider evidence'
     assert.equal(payload.nhiIdentities[1].usedFor, 'MCP_SERVER');
     assert.equal(payload.nhiIdentities[1].mcpServerHost, 'demo.example');
     assert.equal(payload.nhiIdentities[1].metadata.scope, 'read');
+    assert.equal(payload.nhiIdentities[1].metadata.inspection, 'Provider access denied');
     assert.equal(payload.gatewayTargets[0].tools, 'GET lookup');
     assert.equal(payload.gatewayTargets[0].selectors, '@lab/maps___lookup');
     assert.match(payload.discoveryWarnings.join(), /AccessDenied/);
@@ -344,9 +345,9 @@ test('ALL inspects current linked secrets in the local account and region only',
         reads.push(command.input);
         return { SecretString: JSON.stringify({ apiKey: 'PRIVATE', expires_at: 1890000000 }) };
     };
-    assert.deepEqual(await inspect(undefined, run), {});
-    assert.deepEqual(await inspect(arn.replace(':1:', ':2:'), run), {});
-    assert.deepEqual(await inspect(arn.replace('us-east-1', 'us-west-2'), run), {});
+    assert.deepEqual(await inspect(undefined, run), { expirySource: 'No secret reference' });
+    assert.deepEqual(await inspect(arn.replace(':1:', ':2:'), run), { expirySource: 'External secret' });
+    assert.deepEqual(await inspect(arn.replace('us-east-1', 'us-west-2'), run), { expirySource: 'External secret' });
     assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
     assert.deepEqual(reads, [{ SecretId: arn, VersionStage: 'AWSCURRENT' }]);
 });
@@ -366,7 +367,7 @@ test('only explicitly allowed provider secrets yield an expiry and never expose 
         assert.deepEqual(command.input, { SecretId: arn, VersionStage: 'AWSCURRENT' });
         return { SecretString: value };
     };
-    assert.deepEqual(await inspect(arn + 'x', run), {});
+    assert.deepEqual(await inspect(arn + 'x', run), { expirySource: 'Inspection disabled' });
     assert.equal(reads, 0);
     for (const input of [jwt, JSON.stringify({ apiKey: jwt }), JSON.stringify({ access_token: jwt })]) {
         value = input;
@@ -374,7 +375,7 @@ test('only explicitly allowed provider secrets yield an expiry and never expose 
     }
     value = JSON.stringify({ expires_at: 1890000000, access_token: 'PRIVATE' });
     assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
-    for (const input of ['opaque', '{broken', 'a.b.c', '{"expires_at": "PRIVATE"}', undefined]) {
+    for (const input of ['opaque', '{broken', 'a.b.c', '{"expires_at": "PRIVATE"}']) {
         value = input;
         assert.deepEqual(await inspect(arn, run), { expirySource: 'No embedded expiry' });
     }
@@ -402,4 +403,49 @@ test('standalone resources never receive NHI enrichment', async () => {
         await nhi.enrich(message, { resourceType }, {}, gatewayArn, {});
         assert.equal(message.requestPayload, '{}');
     }
+});
+
+test('expiry inspection distinguishes missing, denied and unreadable secrets without exposing values', async () => {
+    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: 'ALL' });
+    const inspect = modules('nhiMetadata').inspectExpiry;
+    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:example-123456';
+    const run = (_, f) => f();
+    for (const [name, expirySource] of [['AccessDeniedException', 'Access denied'], ['ResourceNotFoundException', 'Current secret unavailable']]) {
+        config.secretsClient.send = async () => { throw awsError(name); };
+        assert.deepEqual(await inspect(arn, run), { expirySource });
+    }
+    assert.deepEqual(await inspect(arn, async () => ({})), { expirySource: 'Inspection incomplete' });
+    config.secretsClient.send = async () => ({ SecretBinary: Buffer.from('PRIVATE') });
+    assert.deepEqual(await inspect(arn, run), { expirySource: 'Unsupported secret format' });
+    for (const expires_at of ['1893456000', '2030-01-01T00:00:00Z']) {
+        config.secretsClient.send = async () => ({ SecretString: JSON.stringify({ expires_at, apiKey: 'PRIVATE' }) });
+        assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1893456000, expirySource: 'Secret expires_at' });
+    }
+});
+
+test('unified discovery snapshot uses the configured DIS endpoint and skips runtime checkpoints', async () => {
+    const { handler, config, state } = fixture({ NHI_DISCOVERY_ONLY: 'true' });
+    const context = { getRemainingTimeInMillis: () => 240000 };
+    const event = { endpoint: config.DATA_INGESTION_ENDPOINT, token: 'test-only' };
+    let posts = 0;
+    global.fetch = async (endpoint, opts) => {
+        assert.equal(endpoint, event.endpoint);
+        assert.equal(opts.redirect, 'error');
+        assert.equal(opts.headers.authorization, event.token);
+        assert.ok(JSON.parse(opts.body).batchData.every(m => JSON.parse(m.tag)['discovery-type'] === 'METADATA_ONLY'));
+        posts++;
+        return { ok: true, json: async () => ({}) };
+    };
+    await assert.rejects(handler({ ...event, endpoint: 'https://other.invalid' }, context), /mismatch/);
+    await assert.rejects(handler({ ...event, token: '' }, context), /authorization/);
+    assert.equal(posts, 0);
+    for (let i = 0; i < 2; i++) {
+        const report = await handler(event, context);
+        assert.equal(report.status, 200);
+        assert.equal(report.sent, 1);
+        assert.equal(report.summary[0].identities, 1);
+        assert.doesNotMatch(JSON.stringify(report), /test-only|PRIVATE/);
+    }
+    assert.equal(posts, 2);
+    assert.ok(!state.manifest && !state.traceManifest && !state.lock);
 });

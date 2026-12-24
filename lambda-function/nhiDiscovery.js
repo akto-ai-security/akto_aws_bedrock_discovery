@@ -55,13 +55,13 @@ async function collect(entry, resource, arn, tags, timeLeft) {
         warnings.add('NHI budget exhausted');
         return false;
     }
-    async function optional(label, request) {
+    async function optional(label, request, failed) {
         if (!hasTime()) return {};
         try {
             return await request();
         } catch (error) {
             warnings.add(label + ': ' + error.name);
-            return {};
+            return failed ? failed(error) : {};
         }
     }
     const coreOwner = async resourceArn => ownership((await optional('AgentCore tags', () =>
@@ -133,13 +133,15 @@ async function collect(entry, resource, arn, tags, timeLeft) {
             warnings.add('External or unsupported credential provider');
             return;
         }
-        const data = await optional('Provider metadata', () => core.send(new Command({ name })));
+        const data = await optional('Provider metadata', () => core.send(new Command({ name })), error => ({
+            inspection: ['AccessDeniedException', 'AccessDenied'].includes(error.name) ? 'Provider access denied' : 'Provider lookup failed'
+        }));
         const storage = await lookupSecret((data.apiKeySecretArn || data.clientSecretArn)?.secretArn);
-        const expiry = oauth || identities.has(ref.providerArn) ? {} : await inspectExpiry(storage.secretArn, optional);
+        const expiry = oauth || identities.has(ref.providerArn) || data.inspection ? {} : await inspectExpiry(storage.secretArn, optional);
         const providerOwner = await coreOwner(ref.providerArn);
         add(ref.providerArn, oauth ? 'OAuth provider' : 'API key', 'AgentCore Identity', evidence, {
             gatewayArn: detail.gatewayArn, targetId: detail.targetId, mcpHost: detail.mcpHost,
-            ...storage, ...expiry, ...providerOwner, scope: ref.scopes?.join(', '), grantType: ref.grantType,
+            ...storage, inspection: data.inspection || storage.inspection, ...expiry, ...providerOwner, scope: ref.scopes?.join(', '), grantType: ref.grantType,
             credentialType: oauth ? 'OAUTH' : 'API_KEY', credentialTypeSource: 'AgentCore provider type',
             credentialSource: data.apiKeySecretSource || data.clientSecretSource, vendor: data.credentialProviderVendor,
             secretPurpose: oauth ? 'OAuth client secret' : 'API key'
