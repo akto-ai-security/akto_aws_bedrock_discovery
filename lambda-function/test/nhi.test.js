@@ -334,6 +334,23 @@ test('MCP gateway discovery includes standalone identities and avoids duplicatin
     assert.equal((await discoverAll()).length, 0);
 });
 
+test('ALL inspects current linked secrets in the local account and region only', async () => {
+    const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: 'ALL' });
+    const inspect = modules('nhiMetadata').inspectExpiry;
+    const run = (_, f) => f();
+    const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:external-123456';
+    const reads = [];
+    config.secretsClient.send = async command => {
+        reads.push(command.input);
+        return { SecretString: JSON.stringify({ apiKey: 'PRIVATE', expires_at: 1890000000 }) };
+    };
+    assert.deepEqual(await inspect(undefined, run), {});
+    assert.deepEqual(await inspect(arn.replace(':1:', ':2:'), run), {});
+    assert.deepEqual(await inspect(arn.replace('us-east-1', 'us-west-2'), run), {});
+    assert.deepEqual(await inspect(arn, run), { accessTokenExpiresAt: 1890000000, expirySource: 'Secret expires_at' });
+    assert.deepEqual(reads, [{ SecretId: arn, VersionStage: 'AWSCURRENT' }]);
+});
+
 test('only explicitly allowed provider secrets yield an expiry and never expose token material', async () => {
     const arn = 'arn:aws:secretsmanager:us-east-1:1:secret:demo-123456';
     const { modules, config } = fixture({ NHI_EXPIRY_SECRET_ARNS: arn });

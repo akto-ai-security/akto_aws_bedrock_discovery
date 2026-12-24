@@ -70,16 +70,17 @@ Parameters:
     Description: Optional customer secret name prefix for metadata on linked secrets. Leave blank for AgentCore-managed secrets only.
   NhiExpirySecretArns:
     Type: String
-    Default: ''
+    Default: 'ALL'
     MaxLength: 1500
-    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6}(,arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6})*$'
-    Description: Optional comma-separated full secret ARNs. Grants the discovery Lambda plaintext read access to current values for local expiry inspection of linked API key providers. Leave empty to disable.
+    AllowedPattern: '^$|^ALL$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6}(,arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9_+=.!@/-]+-[a-zA-Z0-9]{6})*$'
+    Description: With NHI enabled, ALL grants the Lambda plaintext access to every current secret in this account and region. Discovery inspects linked API key providers for expiry. Supply comma-separated full secret ARNs to narrow access or leave empty to disable.
   NhiCreatorHistory:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
     Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
+  NhiAllExpirySecrets: !Equals [!Ref NhiExpirySecretArns, 'ALL']
   NhiExpiryEnabled: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiExpirySecretArns, '']]]
   NhiCustomerSecrets: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiSecretPrefix, '']]]
   NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
@@ -178,7 +179,10 @@ Resources:
                   - NhiExpiryEnabled
                   - Effect: Allow
                     Action: secretsmanager:GetSecretValue
-                    Resource: !Split [',', !Ref NhiExpirySecretArns]
+                    Resource: !If
+                      - NhiAllExpirySecrets
+                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:*'
+                      - !Split [',', !Ref NhiExpirySecretArns]
                     Condition:
                       StringEquals:
                         aws:ResourceAccount: !Ref AWS::AccountId

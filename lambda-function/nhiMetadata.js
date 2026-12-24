@@ -65,7 +65,7 @@ async function creator(arn, type, optional) {
 }
 
 async function inspectExpiry(arn, optional) {
-    if (!arn?.startsWith(secretBase) || !NHI_EXPIRY_SECRET_ARNS.has(arn)) return {};
+    if (!arn?.startsWith(secretBase) || !(NHI_EXPIRY_SECRET_ARNS.has('ALL') || NHI_EXPIRY_SECRET_ARNS.has(arn))) return {};
     return optional('Token expiry', async () => {
         const { SecretString } = await secretsClient.send(new GetSecretValueCommand({ SecretId: arn, VersionStage: 'AWSCURRENT' }));
         const unavailable = { expirySource: 'No embedded expiry' };
