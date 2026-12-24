@@ -10,9 +10,8 @@
  * 'AGENT'.
  */
 const { GetAgentCommand, ListAgentsCommand, ListTagsForResourceCommand: BedrockAgentListTagsCommand } = require('@aws-sdk/client-bedrock-agent');
-const { ListAttachedRolePoliciesCommand } = require('@aws-sdk/client-iam');
 const { getRoleSecurityProfile } = require('./iamPermissions');
-const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, INGEST_SERVICE_AGENT_TRAFFIC, bedrockAgentClient, iamClient } = require('./config');
+const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, INGEST_SERVICE_AGENT_TRAFFIC, bedrockAgentClient } = require('./config');
 const { buildAgentMessage } = require('./messageBuilder');
 
 const agentNameCache = {};
@@ -182,22 +181,16 @@ async function createStandardMessage(pair) {
             traceData: pair.traceData || {}
         };
     } else if (pair.logType === 'SERVICE_AGENT') {
-        // There's no Bedrock Agent resource to query here (GetAgent/ListTagsForResource
-        // would just fail), but the caller's own IAM role is real — its attached
-        // policies are fetched directly, giving this the same execution-role/policy tag
-        // shape a real agent's role enrichment produces. Only IAM roles have policies
-        // fetchable this way; an IAM_USER caller gets the execution-role name with no
-        // policy lookup rather than a call to the wrong API.
-        const roleName = pair.botName;
-        const callerRoleArn = `arn:aws:iam::${pair.accountId || AWS_ACCOUNT_ID}:role/${roleName}`;
-        agentTags = await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
-            'bedrock-execution-role-arn': callerRoleArn,
-            'bedrock-execution-role': roleName,
-            // An IAM_USER caller has no role to profile; only a role is readable here,
-            // and the profile supplies bedrock-role-policies for the IAM_ROLE case.
-            'bedrock-role-policies': '',
-            ...(pair.callerKind === 'IAM_ROLE' ? await getRoleSecurityProfile(callerRoleArn, 'bedrock') : {})
-        }));
+        const roleName = pair.callerKind === 'IAM_USER' ? '' : pair.botName;
+        if (roleName) {
+            const callerRoleArn = `arn:aws:iam::${pair.accountId || AWS_ACCOUNT_ID}:role/${roleName}`;
+            agentTags = await fetchTagsCached(`caller-enriched-${roleName}`, async () => ({
+                'bedrock-execution-role-arn': callerRoleArn,
+                'bedrock-execution-role': roleName,
+                'bedrock-role-policies': '',
+                ...(pair.callerKind === 'IAM_ROLE' ? await getRoleSecurityProfile(callerRoleArn, 'bedrock') : {})
+            }));
+        }
         awsMetadata = {
             model: pair.modelId,
             'bedrock-execution-role': roleName,
@@ -228,7 +221,7 @@ function buildServiceAgentDiscoveryMessage(resource, logEntry) {
         description: `Direct model caller (${resource.callerKind || 'UNKNOWN'})`,
         agentStatus: 'ACTIVE',
         foundationModel: logEntry.modelId || 'unknown-model',
-        agentResourceRoleArn: `arn:aws:iam::${AWS_ACCOUNT_ID}:role/${resource.callerName}`,
+        agentResourceRoleArn: resource.callerKind === 'IAM_USER' ? undefined : `arn:aws:iam::${AWS_ACCOUNT_ID}:role/${resource.callerName}`,
         createdAt: logEntry.timestamp,
         updatedAt: logEntry.timestamp,
         arn: logEntry.identity?.arn || ''
@@ -241,21 +234,23 @@ function buildServiceAgentDiscoveryMessage(resource, logEntry) {
  * running low — anything not yet discovered stays absent from `discoveredAgents`,
  * so it's picked up automatically on the next invocation.
  */
-async function discoverAllNewAgents(discoveredAgents, timeLeft) {
+async function discoverAllNewAgents(discoveredAgents, timeLeft, nhi) {
     const messages = [];
 
     const agents = await listAllAgents();
     for (const agent of agents) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining agent discovery'); return messages; }
         const key = `agent-${agent.agentId}`;
-        if (discoveredAgents[key]) continue;
+        const previous = discoveredAgents[key];
+        if (previous && !nhi?.due(previous)) continue;
         try {
             const metadata = await getAgentMetadata(agent.agentId);
             if (!metadata) continue;
-            let agentTags = await fetchTagsCached(`agent-${agent.agentId}`, () => getBedrockAgentTags(agent.agentId));
-            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId);
+            let agentTags = nhi ? await getBedrockAgentTags(agent.agentId) : await fetchTagsCached(`agent-${agent.agentId}`, () => getBedrockAgentTags(agent.agentId));
+            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId, metadata.agentResourceRoleArn);
             const arn = metadata.agentArn || `arn:aws:bedrock:${AWS_REGION}:${AWS_ACCOUNT_ID}:agent/${agent.agentId}`;
-            messages.push(buildAgentMessage({ ...metadata, resourceType: 'AGENT', arn, agentTags, harnessTags: {} }, false));
+            const message = buildAgentMessage({ ...metadata, resourceType: 'AGENT', arn, agentTags, harnessTags: {} }, false);
+            messages.push(message);
             // The execution role is persisted with the agent so the role map can be
             // rebuilt from the manifest instead of re-querying every agent each run —
             // and so "which role belongs to which agent" is answerable from the
@@ -270,8 +265,14 @@ async function discoverAllNewAgents(discoveredAgents, timeLeft) {
                 roleName: metadata.agentResourceRoleArn ? extractRoleNameFromArn(metadata.agentResourceRoleArn) : '',
                 discoveredAt: new Date().toISOString()
             };
+            if (previous) discoveredAgents[key].discoveredAt = previous.discoveredAt;
+            if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, agentTags);
 
             // Build role mapping for log processing
+            if (previous?.roleName) {
+                const mapped = roleToResourcesMap[previous.roleName] || [];
+                roleToResourcesMap[previous.roleName] = mapped.filter(r => r.agentId !== agent.agentId);
+            }
             if (metadata.agentResourceRoleArn) {
                 const roleName = extractRoleNameFromArn(metadata.agentResourceRoleArn);
                 if (roleName) {

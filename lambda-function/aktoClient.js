@@ -5,7 +5,7 @@
  *
  */
 const {
-    DATA_INGESTION_ENDPOINT, AKTO_API_KEY, SEND_BATCH_SIZE, MAX_BATCH_BYTES,
+    DATA_INGESTION_ENDPOINT, AKTO_API_KEY, NHI_DISCOVERY_ONLY, SEND_BATCH_SIZE, MAX_BATCH_BYTES,
     SEND_DEADLINE_MARGIN_MS, FETCH_TIMEOUT_MS, MAX_SEND_ATTEMPTS, SEND_CONCURRENCY
 } = require('./config');
 
@@ -54,13 +54,14 @@ function buildBatches(messages) {
  * fails fast and loudly instead of silently eating the rest of the Lambda's time
  * budget until the platform kills the whole invocation.
  */
-async function postWithTimeout(body, timeoutMs) {
+async function postWithTimeout(body, timeoutMs, authorization) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const response = await fetch(DATA_INGESTION_ENDPOINT, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', authorization: AKTO_API_KEY, 'User-Agent': 'AKTO-Bedrock-Monitor/3.0' },
+            ...(NHI_DISCOVERY_ONLY ? { redirect: 'error' } : {}),
+            headers: { 'Content-Type': 'application/json', authorization, 'User-Agent': 'AKTO-Bedrock-Monitor/3.0' },
             body: JSON.stringify(body),
             signal: controller.signal
         });
@@ -113,12 +114,12 @@ function isPermanentRejection(error) {
  * Each attempt's timeout is clamped to the time actually remaining, so the 25s
  * default can't overrun a 10s deadline.
  */
-async function sendBatchWithRetry(batch, batchNum, totalBatches, timeLeft) {
+async function sendBatchWithRetry(batch, batchNum, totalBatches, timeLeft, authorization) {
     for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
         const remaining = timeLeft ? timeLeft() - SEND_DEADLINE_MARGIN_MS : FETCH_TIMEOUT_MS;
         const timeoutMs = Math.min(FETCH_TIMEOUT_MS, Math.max(1000, remaining));
         try {
-            const result = await postWithTimeout({ batchData: batch }, timeoutMs);
+            const result = await postWithTimeout({ batchData: batch }, timeoutMs, authorization);
             console.log(`✅ Batch ${batchNum}/${totalBatches} sent (${batch.length} message(s), attempt ${attempt})`);
             return result;
         } catch (error) {
@@ -143,7 +144,7 @@ async function sendBatchWithRetry(batch, batchNum, totalBatches, timeLeft) {
  * throws for anything transient (timeout, 429, 503, connection reset) and for
  * the deadline, because that data SHOULD be retried.
  */
-async function sendToDataIngestionService(messages, timeLeft) {
+async function sendToDataIngestionService(messages, timeLeft, authorization = AKTO_API_KEY) {
     if (messages.length === 0) return { sent: 0, quarantined: [] };
 
     const batches = buildBatches(messages);
@@ -169,7 +170,7 @@ async function sendToDataIngestionService(messages, timeLeft) {
                 return;
             }
             try {
-                await sendBatchWithRetry(batches[i], i + 1, batches.length, timeLeft);
+                await sendBatchWithRetry(batches[i], i + 1, batches.length, timeLeft, authorization);
                 sent += batches[i].length;
             } catch (error) {
                 if (!isPermanentRejection(error)) {

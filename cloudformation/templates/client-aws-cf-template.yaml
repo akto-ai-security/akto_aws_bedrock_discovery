@@ -41,7 +41,7 @@ Parameters:
       latest version. Gateway interception requires v4.1 or later. After the
       stack is created the updater keeps this current on its own, so this value
       only decides which build the account STARTS on.
-    Default: 'v4.6'
+    Default: 'v4.7'
     AllowedPattern: '^v[0-9]+\.[0-9]+$'
     ConstraintDescription: 'Must be in format: v1.0, v1.1, v2.0, etc.'
 
@@ -57,7 +57,39 @@ Parameters:
     Default: 'true'
     AllowedValues: ['true', 'false']
 
+  EnableNhiDiscovery:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials. No standalone IAM inventory is sent. The role retains IAM credential listing permissions.
+
+  NhiSecretPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
+    Description: Optional customer secret name prefix for metadata on linked secrets. Leave blank for AgentCore-managed secrets only.
+  NhiRuntime:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Correlate role activity over the last 24 hours. Grants regional CloudTrail lookup and Lambda configuration reads, which can expose environment variables. Only the role and exact local Secrets Manager ARN references are retained. STS session lookup covers seven days.
+  NhiTrailLogGroup:
+    Type: String
+    Default: ''
+    AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
+    Description: Optional existing CloudWatch Logs group receiving regional CloudTrail data events. Does not create or enable a trail.
+  NhiCreatorHistory:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
+  NhiCustomerSecrets: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiSecretPrefix, '']]]
+  NhiRuntimeEnabled: !And [!Condition NhiEnabled, !Equals [!Ref NhiRuntime, 'true']]
+  NhiReadEvents: !Or [!Condition NhiHistory, !Condition NhiRuntimeEnabled]
+  NhiReadTrailLogs: !And [!Condition NhiRuntimeEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
+  NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
+  NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
   InterceptionEnabled: !Equals [!Ref EnableGatewayInterception, 'true']
@@ -86,6 +118,91 @@ Resources:
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
       Policies:
+        - !If
+          - NhiEnabled
+          - PolicyName: AktoNhiMetadata
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - bedrock-agentcore:GetGateway
+                    - bedrock-agentcore:ListGatewayTargets
+                    - bedrock-agentcore:GetGatewayTarget
+                  Resource: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
+                - Effect: Allow
+                  Action:
+                    - bedrock-agentcore:GetApiKeyCredentialProvider
+                    - bedrock-agentcore:GetOauth2CredentialProvider
+                  Resource:
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/*'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
+                - Effect: Allow
+                  Action: [bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup, bedrock:ListAgentKnowledgeBases]
+                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+                - Effect: Allow
+                  Action: [bedrock:GetKnowledgeBase, bedrock:ListDataSources, bedrock:GetDataSource]
+                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*'
+                - Effect: Allow
+                  Action: bedrock-agentcore:ListGateways
+                  Resource: '*'
+                  Condition:
+                    StringEquals:
+                      aws:RequestedRegion: !Ref AWS::Region
+                - Effect: Allow
+                  Action: bedrock-agentcore:GetWorkloadIdentity
+                  Resource:
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*'
+                - Effect: Allow
+                  Action: bedrock-agentcore:GetResourcePolicy
+                  Resource:
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
+                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*'
+                - Effect: Allow
+                  Action: [lambda:GetPolicy, lambda:ListTags]
+                  Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
+                - Effect: Allow
+                  Action: iam:ListServiceSpecificCredentials
+                  Resource: '*'
+                - Effect: Allow
+                  Action: [iam:GetUser, iam:ListAccessKeys, iam:GetAccessKeyLastUsed]
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:user/*'
+                - Effect: Allow
+                  Action: iam:ListPolicyTags
+                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
+                - !If
+                  - NhiRuntimeEnabled
+                  - Effect: Allow
+                    Action: lambda:GetFunctionConfiguration
+                    Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiReadTrailLogs
+                  - Effect: Allow
+                    Action: logs:FilterLogEvents
+                    Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiReadEvents
+                  - Effect: Allow
+                    Action: cloudtrail:LookupEvents
+                    Resource: '*'
+                    Condition:
+                      StringEquals:
+                        aws:RequestedRegion: !Ref AWS::Region
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiCustomerSecrets
+                  - Effect: Allow
+                    Action: [secretsmanager:DescribeSecret, secretsmanager:GetResourcePolicy, secretsmanager:ListSecretVersionIds]
+                    Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
+                  - !Ref AWS::NoValue
+                - Effect: Allow
+                  Action: [secretsmanager:DescribeSecret, secretsmanager:GetResourcePolicy, secretsmanager:ListSecretVersionIds]
+                  Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
+          - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
           PolicyDocument:
             Version: '2012-10-17'
@@ -173,6 +290,11 @@ Resources:
         Variables:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
+          ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
+          NHI_SECRET_PREFIX: !If [NhiCustomerSecrets, !Ref NhiSecretPrefix, '']
+          NHI_RUNTIME: !If [NhiRuntimeEnabled, 'true', 'false']
+          NHI_TRAIL_LOG_GROUP: !If [NhiReadTrailLogs, !Ref NhiTrailLogGroup, '']
+          NHI_CREATOR_HISTORY: !If [NhiHistory, 'true', 'false']
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix
           MARKERS_BUCKET_NAME: !Ref MarkersBucketName

@@ -10,6 +10,7 @@
  *     traceManifest.js) — a Harness/Runtime never appears in the S3 pipeline.
  */
 const config = require('./config');
+const { createNhiEnrichment } = require('./nhiDiscovery');
 const { getManifest, updateManifest } = require('./manifest');
 const { openLogFileCursor, processLogFile, resetLogStats, getLogStats } = require('./s3Logs');
 const { discoverAllNewAgents, rebuildRoleMapFromDiscoveredAgents, resetRunLogState, getIdentityStats } = require('./discovery');
@@ -174,8 +175,8 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
     await rebuildRoleMapFromDiscoveredAgents(discoveredAgents, timeLeft);
 
     console.log('📋 Discovering agents...');
-    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft);
-    console.log(`✅ Discovery: ${discoveryMessages.length} new resource(s) found`);
+    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
+    console.log(`✅ Discovery: ${discoveryMessages.length} resource(s) discovered or refreshed`);
 
     if (discoveryMessages.length > 0) {
         totalSent += await flush(discoveryMessages, discoveredAgents, 0, position, [], sendTimeLeft, failedMessages);
@@ -281,8 +282,8 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
     let totalSent = 0;
 
     console.log('📋 Discovering AgentCore harnesses/runtimes...');
-    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft);
-    console.log(`✅ AgentCore discovery: ${discoveryMessages.length} new resource(s) found`);
+    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
+    console.log(`✅ AgentCore discovery: ${discoveryMessages.length} resource(s) discovered or refreshed`);
     if (discoveryMessages.length > 0) {
         totalSent += await flushTrace(discoveryMessages, discoveredAgents, logGroupCheckpoints, sendTimeLeft);
     }
@@ -344,6 +345,30 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
     return { logGroupsFound: logGroups.length, groupsProcessed, groupsDeferred, totalSent };
 }
 
+async function discoverySnapshot(event, timeLeft) {
+    if (!config.ENABLE_NHI_DISCOVERY || !config.DATA_INGESTION_ENDPOINT || event?.endpoint !== config.DATA_INGESTION_ENDPOINT ||
+        typeof event.token !== 'string' || !event.token.trim()) throw new Error('Missing discovery authorization or endpoint mismatch');
+    const messages = [];
+    for (const discover of [discoverAllNewAgents, discoverNewResources]) {
+        messages.push(...await discover({}, timeLeft, createNhiEnrichment(timeLeft)));
+    }
+    if (!messages.length) throw new Error('No resources discovered');
+    const summary = messages.map(message => {
+        const tags = JSON.parse(message.tag);
+        if (tags['account-id'] !== config.AWS_ACCOUNT_ID || tags.region !== config.AWS_REGION ||
+            tags.source !== 'AWS_BEDROCK' || tags['discovery-type'] !== 'METADATA_ONLY') throw new Error('Unexpected discovery record');
+        const payload = JSON.parse(message.requestPayload);
+        const identities = payload.nhiIdentities || [];
+        const warnings = payload.discoveryWarnings || [];
+        if (!payload.nhiSchemaVersion && payload.resourceType !== 'GATEWAY') warnings.push('Base discovery only');
+        return { resource: payload.resourceName, type: payload.resourceType, identities: identities.length,
+            roleEvents: identities.reduce((n, row) => n + (row.metadata?.bindings || []).filter(b => b.evidence === 'CloudTrail').length, 0),
+            mcpIdentities: identities.filter(row => row.usedFor === 'MCP_SERVER').length, warnings };
+    });
+    const { sent, quarantined } = await sendToDataIngestionService(messages, timeLeft, event.token);
+    return { status: quarantined.length ? 422 : 200, sent, summary };
+}
+
 /**
  * Main handler.
  *
@@ -355,6 +380,7 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
  * starvation is visible rather than inferred.
  */
 exports.handler = async (event, context) => {
+    if (config.NHI_DISCOVERY_ONLY) return discoverySnapshot(event, () => context.getRemainingTimeInMillis());
     console.log(`🚀 AKTO Bedrock Log Processor started — build ${config.CODE_VERSION}`);
     console.log(`📍 Region: ${config.AWS_REGION} | Event: ${event?.source || 'manual'} | Time budget: ${context.getRemainingTimeInMillis()}ms`);
     logMemory('start');
