@@ -565,13 +565,13 @@ test('function configuration emits only exact same-region secret references and 
     assert.deepEqual(calls, ['DescribeSecretCommand', 'GetResourcePolicyCommand', 'ListSecretVersionIdsCommand']);
 });
 
-test('a role with no recent tool calls keeps the latest expired STS session in a seven day window', async () => {
+test('a role with no recent tool calls keeps the latest expired STS session in a 90-day window', async () => {
     const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
-    const issued = new Date(Date.now() - 2 * 86400000).toISOString();
-    const expiry = new Date(Date.now() - 2 * 86400000 + 3600000).toISOString();
+    const issued = new Date(Date.now() - 60 * 86400000).toISOString();
+    const expiry = new Date(Date.now() - 60 * 86400000 + 3600000).toISOString();
     config.trailClient.send = async cmd => {
         if (cmd.input.LookupAttributes[0].AttributeKey === 'EventName') return { Events: [] };
-        assert.equal(cmd.input.EndTime - cmd.input.StartTime, 7 * 86400000);
+        assert.equal(cmd.input.EndTime - cmd.input.StartTime, 90 * 86400000);
         return { Events: [{ EventName: 'AssumeRole', CloudTrailEvent: JSON.stringify({
             eventSource: 'sts.amazonaws.com', eventName: 'AssumeRole', recipientAccountId: '1', eventTime: issued,
             requestParameters: { roleArn: role }, responseElements: { credentials: {

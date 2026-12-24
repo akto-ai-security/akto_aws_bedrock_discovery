@@ -113,7 +113,7 @@ async function runtimeIndex(optional) {
             if (!ids.has(key)) ids.set(key, 'sts-' + ids.size);
             event.id = ids.get(key);
         }
-        const since = new Date(end - 7 * 86400000);
+        const since = new Date(end - 90 * 86400000);
         if (!lookups.has(role)) {
             lookups.set(role, optional('STS issuance', async () => {
                 const page = await lookupHistory({
