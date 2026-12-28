@@ -176,7 +176,7 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
 
     console.log('📋 Discovering agents...');
     const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
-    console.log(`✅ Discovery: ${discoveryMessages.length} resource(s) discovered or refreshed`);
+    console.log(`✅ Discovery: ${discoveryMessages.length} new resource(s) found`);
 
     if (discoveryMessages.length > 0) {
         totalSent += await flush(discoveryMessages, discoveredAgents, 0, position, [], sendTimeLeft, failedMessages);
@@ -283,7 +283,7 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
 
     console.log('📋 Discovering AgentCore harnesses/runtimes...');
     const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
-    console.log(`✅ AgentCore discovery: ${discoveryMessages.length} resource(s) discovered or refreshed`);
+    console.log(`✅ AgentCore discovery: ${discoveryMessages.length} new resource(s) found`);
     if (discoveryMessages.length > 0) {
         totalSent += await flushTrace(discoveryMessages, discoveredAgents, logGroupCheckpoints, sendTimeLeft);
     }

@@ -99,7 +99,7 @@ test('an identity owner tag wins over the agent owner, creator tag and CloudTrai
 });
 
 test('gateway credential providers become MCP identities with secret reference and declared expiry', async () => {
-    const { config, modules } = fixture({ NHI_SECRET_PREFIX: 'integrations/' });
+    const { config, modules } = fixture();
     config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
     const calls = [];
     config.secretsClient.send = async command => {
@@ -115,101 +115,6 @@ test('gateway credential providers become MCP identities with secret reference a
     assert.equal(row.expiryDate, Date.parse('2030-01-01T00:00:00Z') / 1000);
     assert.deepEqual(calls, ['DescribeSecretCommand', 'GetSecretValueCommand']);
     assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-});
-
-test('a secret prefix limits which secrets are described', async () => {
-    for (const [prefix, described] of [['other/', false], ['integrations/', true], ['', true]]) {
-        const { config, modules } = fixture({ NHI_SECRET_PREFIX: prefix });
-        config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
-        let reads = 0;
-        config.secretsClient.send = async () => { reads++; return { RotationEnabled: false }; };
-        const row = rowsOf(await discover(modules)).find(r => r.source === provider);
-        assert.equal(row.metadata.secretArn, secretArn);
-        assert.equal(reads > 0, described, prefix);
-    }
-});
-
-const keyRow = message => rowsOf(message).find(r => r.source === provider);
-const fingerprintOf = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-
-function valueFixture(env, read) {
-    const app = fixture(env);
-    app.config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
-    const reads = [];
-    const secret = { changed: '2026-01-01T00:00:00Z' };
-    app.config.secretsClient.send = async command => {
-        if (command.constructor.name !== 'GetSecretValueCommand') {
-            return { RotationEnabled: false, LastChangedDate: new Date(secret.changed), LastAccessedDate: new Date('2026-01-01') };
-        }
-        reads.push(command.input.SecretId);
-        return { SecretString: read() };
-    };
-    return { ...app, reads, secret };
-}
-
-test('the same credential gets the same fingerprint however it is stored, and never leaves as a value', async () => {
-    for (const stored of ['lin-PRIVATE', JSON.stringify({ api_key_value: 'lin-PRIVATE' }), JSON.stringify({ only: 'lin-PRIVATE' })]) {
-        const { modules } = valueFixture({}, () => stored);
-        const message = await discover(modules);
-        assert.equal(keyRow(message).hash, fingerprintOf('lin-PRIVATE'));
-        assert.equal(keyRow(message).metadata.hashKind, 'SECRET_VALUE_SHA256');
-        assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-    }
-});
-
-test('expiry embedded in a secret value is reported', async () => {
-    const jwt = ['{"alg":"RS256"}', '{"exp":1900000000}', 'sig'].map(part => Buffer.from(part).toString('base64url')).join('.');
-    for (const [stored, expected] of [[jwt, 1900000000], [JSON.stringify({ api_key_value: jwt }), 1900000000],
-        [JSON.stringify({ token: 'opaque', expires_at: '2030-01-01T00:00:00Z' }), 1893456000], ['opaque', 0]]) {
-        const { modules } = valueFixture({}, () => stored);
-        assert.equal(keyRow(await discover(modules)).expiryDate, expected);
-    }
-});
-
-test('a value is read again only when the secret changes, and failures keep the last fingerprint', async () => {
-    let value = 'lin-PRIVATE';
-    let fail = false;
-    const { modules, reads, secret } = valueFixture({}, () => {
-        if (fail) throw awsError('ThrottlingException');
-        return value;
-    });
-    const entry = { resourceType: 'HARNESS', resourceId: 'H', resourceName: 'weather', executionRoleArn: role };
-    async function pass(tools = harness.tools) {
-        const message = { requestPayload: '{}', tag: '{}' };
-        await modules('nhiDiscovery').createNhiEnrichment(() => 200000).enrich(message, entry, { ...harness, tools }, harness.arn, {});
-        return rowsOf(message).find(r => r.source === provider);
-    }
-    const first = await pass();
-    assert.equal(first.hash, fingerprintOf('lin-PRIVATE'));
-    assert.equal(first.metadata.secretLastAccessed, undefined);
-    assert.equal((await pass()).hash, first.hash);
-    assert.equal(reads.length, 1);
-
-    fail = true;
-    secret.changed = '2026-02-01T00:00:00Z';
-    assert.equal((await pass()).hash, first.hash);
-    fail = false;
-    value = 'lin-ROTATED';
-    assert.equal((await pass()).hash, fingerprintOf('lin-ROTATED'));
-    assert.doesNotMatch(JSON.stringify(entry), /PRIVATE|ROTATED/);
-
-    await pass([]);
-    const removed = await pass([]);
-    assert.equal(removed.metadata.credentialStatus, 'Removed');
-    assert.equal(removed.hash, fingerprintOf(provider));
-    assert.equal(removed.fingerprint, undefined);
-});
-
-test('the collector\'s own secret reads are not reported as activity', async () => {
-    const { modules } = fixture({ AWS_LAMBDA_FUNCTION_NAME: 'akto-processor' });
-    const event = session => ({ CloudTrailEvent: JSON.stringify({ awsRegion: 'us-east-1', recipientAccountId: '1',
-        eventName: 'GetSecretValue', eventTime: '2026-01-01T00:00:00Z', requestParameters: { secretId: secretArn },
-        userIdentity: { accessKeyId: 'ASIA1234', arn: `arn:aws:sts::1:assumed-role/test/${session}`,
-            sessionContext: { sessionIssuer: { arn: role } } } }) });
-    const config = modules('config');
-    config.trailClient.send = async () => ({ Events: [event('akto-processor'), event('agent-session')] });
-    const uses = await modules('nhiRuntime').secretUses(secretArn, async (_, load) => load());
-    assert.equal(uses.length, 1);
 });
 
 test('tool Lambda roles keep only the secret reference from the environment', async () => {

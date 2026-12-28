@@ -10,7 +10,7 @@ const { DescribeSecretCommand, GetSecretValueCommand } = require('@aws-sdk/clien
 const { listAllPages, getAgentRuntimeMetadata } = require('./traceDiscovery');
 const { getGatewayDetail, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 const { lookupHistory, trailDetail, recentSessions, secretUses, vaultUses, activityFor } = require('./nhiRuntime');
-const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_SECRET_PREFIX,
+const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY,
     TIME_SAFETY_MARGIN_MS, iamClient, lambdaClient, secretsClient, bedrockAgentClient,
     bedrockAgentCoreControlClient: core } = require('./config');
 
@@ -81,8 +81,7 @@ function epochSeconds(value) {
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
-const inspectable = secretArn => secretArn?.startsWith(`${secretBase}bedrock-agentcore-identity!default/`) ||
-    secretArn?.startsWith(secretBase + NHI_SECRET_PREFIX);
+const inspectable = secretArn => secretArn?.startsWith(secretBase);
 
 function parseJson(text) {
     try {

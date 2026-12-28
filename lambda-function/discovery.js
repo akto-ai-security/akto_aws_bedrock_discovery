@@ -254,7 +254,7 @@ async function discoverAllNewAgents(discoveredAgents, timeLeft, nhi) {
             const metadata = await getAgentMetadata(agent.agentId);
             if (!metadata) continue;
             let agentTags = nhi ? await getBedrockAgentTags(agent.agentId) : await fetchTagsCached(`agent-${agent.agentId}`, () => getBedrockAgentTags(agent.agentId));
-            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId, metadata.agentResourceRoleArn);
+            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId, nhi && metadata.agentResourceRoleArn);
             const arn = metadata.agentArn || `arn:aws:bedrock:${AWS_REGION}:${AWS_ACCOUNT_ID}:agent/${agent.agentId}`;
             const message = buildAgentMessage({ ...metadata, resourceType: 'AGENT', arn, agentTags, harnessTags: {} }, false);
             messages.push(message);

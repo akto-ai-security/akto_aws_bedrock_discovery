@@ -1,6 +1,5 @@
-const { FilterLogEventsCommand } = require('@aws-sdk/client-cloudwatch-logs');
 const { LookupEventsCommand } = require('@aws-sdk/client-cloudtrail');
-const { AWS_ACCOUNT_ID, AWS_REGION, NHI_TRAIL_LOG_GROUP, trailClient, cloudWatchLogsClient } = require('./config');
+const { AWS_ACCOUNT_ID, AWS_REGION, trailClient } = require('./config');
 
 const coreBase = `arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:`;
 const secretBase = `arn:aws:secretsmanager:${AWS_REGION}:${AWS_ACCOUNT_ID}:secret:`;
@@ -84,18 +83,6 @@ const secretUses = (secretArn, optional) => lookupUses('ResourceName', secretArn
 async function vaultUses(optional) {
     const uses = [];
     for (const eventName of VAULT_EVENTS) uses.push(...await lookupUses('EventName', eventName, optional, PAGES));
-    if (!NHI_TRAIL_LOG_GROUP) return uses;
-    const end = Date.now();
-    let nextToken;
-    for (let page = 0; page < PAGES; page++) {
-        const result = await optional('Trail log events', () => cloudWatchLogsClient.send(new FilterLogEventsCommand({
-            logGroupName: NHI_TRAIL_LOG_GROUP, startTime: end - USE_WINDOW_MS, endTime: end, limit: 200, nextToken,
-            filterPattern: `{ ${USE_EVENTS.map(name => `($.eventName = "${name}")`).join(' || ')} }`
-        })));
-        for (const event of result.events || []) uses.push(...usesOf(parseEvent(event.message)));
-        nextToken = result.nextToken;
-        if (!nextToken) break;
-    }
     return uses;
 }
 

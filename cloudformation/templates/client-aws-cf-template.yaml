@@ -68,18 +68,7 @@ Parameters:
       of the secrets those agents use, inside this account, sending only a SHA-256 fingerprint and any expiry embedded
       in the value.
 
-  NhiSecretPrefix:
-    Type: String
-    Default: ''
-    AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
-    Description: Optional name prefix that limits which customer secrets NHI discovery can read metadata for. Leave blank for all secrets in this region. Also limits which secret values are read.
-  NhiTrailLogGroup:
-    Type: String
-    Default: ''
-    AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
-    Description: Optional existing CloudWatch Logs group receiving regional CloudTrail events, for accounts with more history than event lookup returns. Does not create or enable a trail.
 Conditions:
-  NhiReadTrailLogs: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
   NhiEnabled: !Equals [!Ref EnableNhi, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
@@ -123,17 +112,6 @@ Resources:
                 - Effect: Allow
                   Action: cloudtrail:LookupEvents
                   Resource: '*'
-                - Effect: Allow
-                  Action: logs:FilterLogEvents
-                  Resource:
-                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
-                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
-                - !If
-                  - NhiReadTrailLogs
-                  - Effect: Allow
-                    Action: logs:FilterLogEvents
-                    Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
-                  - !Ref AWS::NoValue
           - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
           PolicyDocument:
@@ -223,8 +201,6 @@ Resources:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
           ENABLE_NHI: !Ref EnableNhi
-          NHI_SECRET_PREFIX: !Ref NhiSecretPrefix
-          NHI_TRAIL_LOG_GROUP: !If [NhiReadTrailLogs, !Ref NhiTrailLogGroup, '']
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix
           MARKERS_BUCKET_NAME: !Ref MarkersBucketName
