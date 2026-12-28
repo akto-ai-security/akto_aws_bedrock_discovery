@@ -168,7 +168,7 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
     }
 
     async function functionRole(functionArn, links) {
-        if (!NHI_RUNTIME || !functionArn?.startsWith(`arn:aws:lambda:${regionAccount}function:`)) return;
+        if (!functionArn?.startsWith(`arn:aws:lambda:${regionAccount}function:`)) return;
         const { Role, Environment } = await optional('Function role', () =>
             lambdaClient.send(new GetFunctionConfigurationCommand({ FunctionName: functionArn })));
         const secrets = secretRefs(Environment?.Variables);
@@ -270,9 +270,9 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
                 }
             }
         }
-        const actionGroups = NHI_RUNTIME ? await listAllPages(nextToken => optional('Action groups', () =>
+        const actionGroups = await listAllPages(nextToken => optional('Action groups', () =>
             bedrockAgentClient.send(new ListAgentActionGroupsCommand({ agentId, agentVersion, nextToken }))),
-        page => page.actionGroupSummaries) : [];
+        page => page.actionGroupSummaries);
         for (const { actionGroupId } of actionGroups) {
             const { agentActionGroup } = await optional('Action group details', () =>
                 bedrockAgentClient.send(new GetAgentActionGroupCommand({ agentId, agentVersion, actionGroupId })));

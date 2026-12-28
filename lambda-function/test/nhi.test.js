@@ -129,17 +129,14 @@ test('a secret prefix limits which secrets are described', async () => {
     }
 });
 
-test('tool Lambda roles need runtime discovery and keep only the secret reference from the environment', async () => {
+test('tool Lambda roles keep only the secret reference from the environment', async () => {
     const toolRole = role + '-tool';
-    for (const enabled of [false, true]) {
-        const { config, modules } = fixture(enabled ? { NHI_RUNTIME: 'true' } : {});
-        config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
-        config.lambdaClient.send = async () => ({ Role: toolRole, Environment: { Variables: { PASSWORD: 'PRIVATE', SECRET_ARN: secretArn } } });
-        const message = await discover(modules);
-        assert.equal(rowsOf(message).some(r => r.source === toolRole), enabled);
-        if (enabled) assert.equal(rowsOf(message).find(r => r.source === toolRole).metadata.secretArn, secretArn);
-        assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-    }
+    const { config, modules } = fixture();
+    config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
+    config.lambdaClient.send = async () => ({ Role: toolRole, Environment: { Variables: { PASSWORD: 'PRIVATE', SECRET_ARN: secretArn } } });
+    const message = await discover(modules);
+    assert.equal(rowsOf(message).find(r => r.source === toolRole).metadata.secretArn, secretArn);
+    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
 });
 
 test('knowledge base and runtime identities are linked to their agent', async () => {

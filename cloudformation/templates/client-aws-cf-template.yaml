@@ -61,7 +61,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials. No standalone IAM inventory is sent. The role retains IAM credential listing permissions.
+    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials. No standalone IAM inventory is sent. Reads tool Lambda configuration, which can expose environment variables; only the role and exact Secrets Manager ARN references are kept. The role retains IAM credential listing permissions.
 
   NhiAccessMode:
     Type: String
@@ -83,7 +83,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Collect runtime evidence from CloudTrail event history (which role fetched which secret or vault credential in the last 7 days, latest sessions and token issuance). Also reads Lambda tool configuration, which can expose environment variables; only the role and exact Secrets Manager ARN references are kept. No tokens or secret values are requested.
+    Description: Collect runtime evidence from CloudTrail event history (which role fetched which secret or vault credential in the last 7 days, latest sessions and token issuance). No tokens or secret values are requested.
   NhiTrailLogGroup:
     Type: String
     Default: ''
@@ -182,12 +182,9 @@ Resources:
                 - Effect: Allow
                   Action: iam:ListPolicyTags
                   Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
-                - !If
-                  - NhiRuntimeEnabled
-                  - Effect: Allow
-                    Action: lambda:GetFunctionConfiguration
-                    Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
-                  - !Ref AWS::NoValue
+                - Effect: Allow
+                  Action: lambda:GetFunctionConfiguration
+                  Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
                 - !If
                   - NhiReadTrailLogs
                   - Effect: Allow
