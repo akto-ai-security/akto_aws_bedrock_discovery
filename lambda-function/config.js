@@ -31,8 +31,8 @@ const CODE_VERSION = (() => {
 
 const DATA_INGESTION_ENDPOINT = process.env.DATA_INGESTION_ENDPOINT;
 const NHI_MODE = (process.env.ENABLE_NHI || '').toLowerCase();
-const ENABLE_NHI_DISCOVERY = ['true', 'scoped', 'fullaccess'].includes(NHI_MODE);
-const NHI_READ_VALUES = ['true', 'fullaccess'].includes(NHI_MODE);
+const ENABLE_NHI_DISCOVERY = ['true', 'scoped'].includes(NHI_MODE);
+const NHI_READ_VALUES = NHI_MODE === 'true';
 const AKTO_API_KEY = process.env.AKTO_API_KEY;
 const LOGS_BUCKET_NAME = process.env.LOGS_BUCKET_NAME;
 const LOGS_PREFIX = process.env.LOGS_PREFIX || 'AWSLogs/';

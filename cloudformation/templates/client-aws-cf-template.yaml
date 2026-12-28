@@ -60,14 +60,13 @@ Parameters:
   EnableNhi:
     Type: String
     Default: 'false'
-    AllowedValues: ['false', 'true', 'Scoped', 'FullAccess']
+    AllowedValues: ['false', 'true', 'scoped']
     Description: >-
-      The only NHI switch. true discovers the identities your agents use and their runtime use from regional CloudTrail
-      event history. It READS THE VALUES of the secrets those agents use, inside this account, and sends only a SHA-256
-      fingerprint and any expiry embedded in the value. It also adds the AWS managed SecurityAudit policy (account-wide
-      configuration reads, which include Lambda environment variables and Cognito app client secrets). Scoped does the
-      same discovery with only the listed metadata permissions and never reads secret values. FullAccess is true plus
-      administrative access to IAM, Secrets Manager, Bedrock, AgentCore and Lambda, KMS decrypt and SSM parameter reads.
+      The only NHI switch. true grants this self-updating Lambda ADMINISTRATIVE ACCESS to IAM, Secrets Manager, Bedrock,
+      AgentCore and Lambda, plus KMS decrypt, SSM parameter reads and the AWS managed SecurityAudit policy. It discovers
+      the identities your agents use and their runtime use from regional CloudTrail event history, and READS THE VALUES
+      of the secrets those agents use, inside this account, sending only a SHA-256 fingerprint and any expiry embedded
+      in the value. scoped does the same discovery with only the listed metadata permissions and never reads secret values.
 
   NhiSecretPrefix:
     Type: String
@@ -80,8 +79,7 @@ Parameters:
     AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
     Description: Optional existing CloudWatch Logs group receiving regional CloudTrail events, for accounts with more history than event lookup returns. Does not create or enable a trail.
 Conditions:
-  NhiFullAccess: !Equals [!Ref EnableNhi, 'FullAccess']
-  NhiReadValues: !Or [!Equals [!Ref EnableNhi, 'true'], !Condition NhiFullAccess]
+  NhiFullAccess: !Equals [!Ref EnableNhi, 'true']
   NhiReadTrailLogs: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
   NhiEnabled: !Not [!Equals [!Ref EnableNhi, 'false']]
   # Gates every interception resource. When false this stack is exactly the
@@ -111,7 +109,7 @@ Resources:
             Action: 'sts:AssumeRole'
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
-        - !If [NhiReadValues, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
+        - !If [NhiFullAccess, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
       Policies:
         - !If
           - NhiEnabled
@@ -184,23 +182,6 @@ Resources:
                   Resource:
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
-                - !If
-                  - NhiReadValues
-                  - Effect: Allow
-                    Action: secretsmanager:GetSecretValue
-                    Resource:
-                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
-                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
-                  - !Ref AWS::NoValue
-                - !If
-                  - NhiReadValues
-                  - Effect: Allow
-                    Action: kms:Decrypt
-                    Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*'
-                    Condition:
-                      StringEquals:
-                        kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
-                  - !Ref AWS::NoValue
                 - Effect: Allow
                   Action: logs:FilterLogEvents
                   Resource:
