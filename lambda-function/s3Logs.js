@@ -11,100 +11,86 @@ const {
     s3Client, LOGS_BUCKET_NAME, LOGS_PREFIX, LOOKBACK_DAYS, MAX_CATCHUP_DAYS, LISTING_SLACK_MS, TIME_SAFETY_MARGIN_MS
 } = require('./config');
 const { extractConversationPairs, extractTraceData } = require('./extractors');
+const { decodeModelOutput } = require('./modelResponse');
+const { buildToolMessage } = require('./messageBuilder');
 const { fetchAgentName, createStandardMessage, findResourceByArn, buildServiceAgentDiscoveryMessage } = require('./discovery');
 
 const gunzipAsync = promisify(gunzip);
 
 const logStats = {
-    agentCalls: 0,              // resolved to a discovered Bedrock Agent — ingested
-    serviceAgentIngested: 0,        // an app or person calling a model directly — ingested, named after the caller
+    agentCalls: 0,              // resolved to a discovered Bedrock Agent
+    serviceAgentIngested: 0,        // an app or person calling a model directly
     serviceAgentCalls: 0,           // dropped: shared role the session couldn't narrow, or ingestion turned off
     noIdentity: 0,              // no usable identity ARN at all
     noConversation: 0,          // parsed fine, but carried no complete exchange
+    conversationsExtracted: 0, toolRequestsExtracted: 0,
+    toolSteps: 0, nonFinalResponses: 0, emptyResponses: 0, incompleteStreams: 0,
+    missingUserText: 0, unsupportedFormats: 0,
+    inputBodiesFetched: 0, outputBodiesFetched: 0,
+    missingInput: 0, missingOutput: 0, invalidBodyReferences: 0,
+    s3AccessDenied: 0, s3NotFound: 0, s3ReadFailures: 0,
+    oversizedBodies: 0, decompressionFailures: 0, invalidBodyJson: 0,
     unparseableLines: 0
 };
 function resetLogStats() { for (const key of Object.keys(logStats)) logStats[key] = 0; }
 function getLogStats() { return { ...logStats }; }
 
-/**
- * Parses an S3 path (s3://bucket/key) into bucket and key components.
- * Returns {bucket, key} or null if invalid.
- */
-function parseS3Path(s3Path) {
-    if (!s3Path || typeof s3Path !== 'string') return null;
-    const match = s3Path.match(/^s3:\/\/([^\/]+)\/(.*)/);
-    if (!match) return null;
-    return { bucket: match[1], key: match[2] };
-}
+// Bound both the download and inflation of a detached request or response.
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
-/**
- * Fetches and decompresses a JSON object from an S3 path.
- * S3 paths for Bedrock logs are always .gz compressed.
- * Returns parsed JSON or null on failure.
- */
-async function fetchJsonFromS3Path(s3Path) {
-    try {
-        const parsed = parseS3Path(s3Path);
-        if (!parsed) {
-            console.warn(`⚠️ Invalid S3 path format: ${s3Path}`);
-            return null;
-        }
+async function resolveBody(entry, side) {
+    const inline = entry[side]?.[side + 'BodyJson'];
+    if (inline != null) return inline;
 
-        const { bucket, key } = parsed;
-        const s3Object = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-        const chunks = [];
-        for await (const chunk of s3Object.Body) chunks.push(chunk);
-        const decompressed = await gunzipAsync(Buffer.concat(chunks));
-        const jsonData = JSON.parse(decompressed.toString('utf-8'));
-        return jsonData;
-    } catch (error) {
-        console.error(`❌ Failed to fetch from S3 path ${s3Path}: ${error.message}`);
+    // Log the category once per pass. S3 paths and JSON errors can include client data.
+    function failed(reason) {
+        if (++logStats[reason] === 1) console.warn('Bedrock ' + side + ' body unavailable: ' + reason);
         return null;
     }
-}
 
-/**
- * Resolves input body JSON from either direct JSON or S3 path.
- * Returns the input body JSON object or {messages: []} if not found.
- */
-async function getInputBodyJson(logEntry) {
-    // Check 1: Direct JSON (fast path - most common)
-    if (logEntry.input?.inputBodyJson) {
-        return logEntry.input.inputBodyJson;
+    const path = entry[side]?.[side + 'BodyS3Path'];
+    if (!path) return failed(side === 'input' ? 'missingInput' : 'missingOutput');
+    const match = typeof path === 'string' && path.match(/^s3:\/\/([^/]+)\/(.+)$/);
+    if (!match || match[1] !== LOGS_BUCKET_NAME || !match[2].startsWith(LOGS_PREFIX)) {
+        return failed('invalidBodyReferences');
     }
 
-    // Check 2: S3 Reference (slow path - for large payloads)
-    if (logEntry.input?.inputBodyS3Path) {
-        console.log(`📥 Fetching input from S3: ${logEntry.input.inputBodyS3Path}`);
-        const data = await fetchJsonFromS3Path(logEntry.input.inputBodyS3Path);
-        if (data) return data;
+    const key = match[2];
+    const chunks = [];
+    let size = 0;
+    try {
+        const object = await s3Client.send(new GetObjectCommand({ Bucket: LOGS_BUCKET_NAME, Key: key }));
+        for await (const chunk of object.Body) {
+            size += chunk.length;
+            if (size > MAX_BODY_BYTES) return failed('oversizedBodies');
+            chunks.push(chunk);
+        }
+    } catch (error) {
+        const status = error.$metadata?.httpStatusCode;
+        if (status === 403 || error.name === 'AccessDenied') return failed('s3AccessDenied');
+        if (status === 404 || error.name === 'NoSuchKey') return failed('s3NotFound');
+        return failed('s3ReadFailures');
     }
 
-    // Fallback: Return empty
-    console.warn(`⚠️ No input data found (neither direct JSON nor S3 path)`);
-    return { messages: [] };
-}
-
-/**
- * Resolves output body JSON from either direct JSON or S3 path.
- * Returns the output body JSON object or {output: {message: {content: []}}} if not found.
- */
-async function getOutputBodyJson(logEntry) {
-    // Check 1: Direct JSON (fast path - most common)
-    if (logEntry.output?.outputBodyJson) {
-        return logEntry.output.outputBodyJson;
+    let bytes = Buffer.concat(chunks, size);
+    // Some readers deliver already-decoded JSON even if the key ends in .gz.
+    const gzip = bytes[0] === 0x1f && bytes[1] === 0x8b;
+    if (gzip) {
+        try {
+            bytes = await gunzipAsync(bytes, { maxOutputLength: MAX_BODY_BYTES });
+        } catch (error) {
+            return failed(error.code === 'ERR_BUFFER_TOO_LARGE' ? 'oversizedBodies' : 'decompressionFailures');
+        }
     }
-
-    // Check 2: S3 Reference (slow path - for large payloads)
-    if (logEntry.output?.outputBodyS3Path) {
-        console.log(`📤 Fetching output from S3: ${logEntry.output.outputBodyS3Path}`);
-        const data = await fetchJsonFromS3Path(logEntry.output.outputBodyS3Path);
-        if (data) return data;
+    let body;
+    try {
+        body = JSON.parse(bytes.toString('utf8'));
+    } catch {
+        return failed(!gzip && key.endsWith('.gz') ? 'decompressionFailures' : 'invalidBodyJson');
     }
-
-    // Fallback: Return empty
-    console.warn(`⚠️ No output data found (neither direct JSON nor S3 path)`);
-    return { output: { message: { content: [] } } };
+    if (body == null) return failed('invalidBodyJson');
+    logStats[side + 'BodiesFetched']++;
+    return body;
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -118,7 +104,7 @@ const DAY_MS = 24 * HOUR_MS;
  * nothing, and inflates the "no usable identity" count with things that were never
  * identities.
  *
- * They are still fully read, just through their owning entry (getInputBodyJson), which
+ * They are still fully read, just through their owning entry (resolveBody), which
  * is the only path that has the context to turn them into a message.
  */
 const isBodyObject = (key) => key.includes('/data/');
@@ -292,8 +278,9 @@ const FOLDER_SKEW_MS = 15 * 60 * 1000;
  * A prefix that does not follow the dated layout falls back to listing it once in full,
  * keeping only unprocessed files and stopping at the time budget.
  */
-async function openLogFileCursor(manifest, timeLeft) {
-    const resume = getResumePoint(manifest);
+async function openLogFileCursor(manifest, timeLeft, recoveryStartMs) {
+    const resume = recoveryStartMs == null ? getResumePoint(manifest)
+        : { startMs: recoveryStartMs, keysAtCheckpoint: new Set() };
     const roots = await findDatedRoots(timeLeft);
     if (roots.length === 0) return openFullListingCursor(resume, timeLeft);
 
@@ -438,19 +425,21 @@ function openFullListingCursor(resume, timeLeft) {
  * log entry at a time rather than the compressed file, the whole decompressed text and
  * an array of its lines together.
  */
-async function processLogFile(bucket, key, discoveredAgents) {
+async function processLogFile(bucket, key, discoveredAgents, recovery = null) {
     const s3Object = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
 
     const messages = [];
+    const seenTools = new Set();
     let entries = 0;
     const processLine = async (line) => {
         if (!line.trim()) return;
         entries++;
         try {
-            messages.push(...await processBedrockLogEntry(JSON.parse(line), discoveredAgents));
-        } catch (parseError) {
-            logStats.unparseableLines++;
-            console.warn(`⚠️ Skipping unparseable log line in ${key}: ${parseError.message}`);
+            const entry = JSON.parse(line);
+            if (recovery && !recovery.accept(entry)) return;
+            messages.push(...await processBedrockLogEntry(entry, discoveredAgents, recovery, seenTools));
+        } catch {
+            if (++logStats.unparseableLines === 1) console.warn('Skipping unparseable Bedrock log line');
         }
     };
 
@@ -473,13 +462,28 @@ async function processLogFile(bucket, key, discoveredAgents) {
     return messages;
 }
 
+// Tool inventory is independent of the decision to emit a conversation.
+// Only use calls in this output. A follow-up may repeat them in its history.
+async function appendToolRequests(messages, entry, resource, tools, seenTools) {
+    if (!tools.length || typeof entry.requestId !== 'string' || !entry.requestId) return;
+    if (resource.type !== 'AGENT' && resource.type !== 'SERVICE_AGENT') return;
+    const botName = resource.type === 'SERVICE_AGENT' ? resource.callerName
+        : await fetchAgentName(resource.agentId, resource.agentName);
+    if (!botName) return;
+    for (const tool of tools) {
+        const key = entry.requestId + ':' + tool.id;
+        if (seenTools.has(key)) continue;
+        seenTools.add(key);
+        messages.push(buildToolMessage(entry, resource, botName, tool));
+        logStats.toolRequestsExtracted++;
+    }
+}
+
 /** Turns one raw Bedrock log-entry JSON line into zero or more AKTO messages. */
-async function processBedrockLogEntry(logEntry, discoveredAgents) {
+async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seenTools) {
     const messages = [];
     try {
-        // Resolve resource from ARN using discovery mappings. Only traffic that maps
-        // to a discovered agent is ingested — a model invoked directly by an
-        // application or a person is out of scope for this pipeline and is skipped.
+        // Apply the same identity and opt-out checks to tool and chat records.
         const resource = findResourceByArn(logEntry.identity?.arn);
         if (!resource) {
             // Either no identity at all, or a shared role the session couldn't narrow.
@@ -489,19 +493,36 @@ async function processBedrockLogEntry(logEntry, discoveredAgents) {
             return messages;
         }
 
-        // Resolve input/output body JSON (handles both direct JSON and S3 paths)
-        const resolvedInputBody = await getInputBodyJson(logEntry);
-        const resolvedOutputBody = await getOutputBodyJson(logEntry);
-
-        // Update logEntry with resolved data for extractConversationPairs
-        if (resolvedInputBody) logEntry.input = { ...logEntry.input, inputBodyJson: resolvedInputBody };
-        if (resolvedOutputBody) logEntry.output = { ...logEntry.output, outputBodyJson: resolvedOutputBody };
-
         if (resource.type === 'AGENT') logStats.agentCalls++;
         else if (resource.type === 'SERVICE_AGENT') logStats.serviceAgentIngested++;
 
-        const pairs = extractConversationPairs(logEntry);
+        const output = await resolveBody(logEntry, 'output');
+        if (output == null) {
+            if (recovery) recovery.unreadable++;
+            return messages;
+        }
+        if (recovery && !recovery.newFormat(output)) return messages;
+        const response = decodeModelOutput(output);
+        if (response.tools) {
+            logStats.toolSteps++;
+            await appendToolRequests(messages, logEntry, resource, response.tools, seenTools);
+        }
+        if (response.status === 'toolSteps') {
+            // Tool-only output needs no separately stored prompt.
+            logStats.noConversation++;
+            return messages;
+        }
+        const input = await resolveBody(logEntry, 'input');
+        if (input == null) {
+            if (recovery) recovery.unreadable++;
+            return messages;
+        }
+        logEntry.input.inputBodyJson = input;
+        logEntry.output.outputBodyJson = output;
+
+        const pairs = extractConversationPairs(logEntry, reason => { logStats[reason]++; }, response);
         if (pairs.length === 0) logStats.noConversation++;
+        logStats.conversationsExtracted += pairs.length;
         for (const pair of pairs) {
             // Populate from discovered resource
             pair.logType = resource.type;
@@ -524,7 +545,7 @@ async function processBedrockLogEntry(logEntry, discoveredAgents) {
                 // into discoveredAgents (same manifest-backed map real agents use) so the
                 // discovery message goes out exactly once per caller, not once per log entry.
                 const serviceAgentKey = `serviceagent-${resource.callerName}`;
-                if (discoveredAgents && !discoveredAgents[serviceAgentKey]) {
+                if (!recovery && discoveredAgents && !discoveredAgents[serviceAgentKey]) {
                     messages.push(buildServiceAgentDiscoveryMessage(resource, logEntry));
                     discoveredAgents[serviceAgentKey] = {
                         resourceId: resource.callerName,
@@ -548,6 +569,7 @@ async function processBedrockLogEntry(logEntry, discoveredAgents) {
             messages.push(await createStandardMessage(pair));
         }
     } catch (error) {
+        if (recovery) recovery.unreadable++;
         console.error(`❌ Error processing log entry: ${error.message}`);
     }
     return messages;

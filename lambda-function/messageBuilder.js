@@ -1,7 +1,7 @@
 /**
  * The single place that knows AKTO's wire format for a mirrored HTTP message.
  */
-const { AWS_REGION, AWS_ACCOUNT_ID } = require('./config');
+const { AWS_REGION, AWS_ACCOUNT_ID, CODE_VERSION } = require('./config');
 const { actorIp } = require('./identityActor');
 
 /**
@@ -173,4 +173,28 @@ function buildAgentMessage(data, isConversation) {
     };
 }
 
-module.exports = { buildAgentMessage, operationToPath };
+// A model requested a tool. This says nothing about execution or its result.
+// Keep the original agent routing, but give each tool a distinct delivery ID
+// and no prompt, usage, trace or guardrail event for a synthetic inventory row.
+function buildToolMessage(entry, resource, botName, tool) {
+    const message = buildAgentMessage({
+        timestamp: entry.timestamp, modelId: entry.modelId, arn: entry.identity.arn,
+        accountId: entry.accountId, region: entry.region,
+        logType: resource.type, agentId: resource.agentId || botName, botName,
+        callerKind: resource.callerKind, operation: 'TOOL_REQUEST',
+        requestId: `${entry.requestId}:tool:${tool.id}`
+    }, true);
+    message.path = '/bedrock/tool/' + tool.name;
+    message.requestHeaders = JSON.stringify({
+        ...JSON.parse(message.requestHeaders),
+        'bedrock-invocation-id': entry.requestId,
+        'bedrock-source-operation': entry.operation,
+        'bedrock-connector-version': CODE_VERSION
+    });
+    message.requestPayload = '{}';
+    message.responsePayload = JSON.stringify({ toolName: tool.name, toolUseId: tool.id, status: 'requested' });
+    message.publishToGuardrails = false;
+    return message;
+}
+
+module.exports = { buildAgentMessage, buildToolMessage, operationToPath };
