@@ -10,7 +10,7 @@ const { DescribeSecretCommand } = require('@aws-sdk/client-secrets-manager');
 const { listAllPages, getAgentRuntimeMetadata } = require('./traceDiscovery');
 const { getGatewayDetail, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 const { lookupHistory, trailDetail, recentSessions, secretUses, vaultUses, activityFor } = require('./nhiRuntime');
-const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_RUNTIME, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
+const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_SECRET_PREFIX,
     TIME_SAFETY_MARGIN_MS, iamClient, lambdaClient, secretsClient, bedrockAgentClient,
     bedrockAgentCoreControlClient: core } = require('./config');
 
@@ -95,7 +95,6 @@ async function workloadIssuances(optional) {
 }
 
 async function creator(arn, type, optional) {
-    if (!NHI_CREATOR_HISTORY) return;
     const eventName = { AGENT: 'CreateAgent', HARNESS: 'CreateHarness', RUNTIME: 'CreateAgentRuntime' }[type];
     const eventSource = type === 'AGENT' ? 'bedrock.amazonaws.com' : 'bedrock-agentcore.amazonaws.com';
     const id = arn.split('/').pop();
@@ -161,7 +160,7 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
         }
         const { Role } = await optional('IAM role', () =>
             iamClient.send(new GetRoleCommand({ RoleName: roleArn.split('/').pop() })));
-        const sessions = NHI_RUNTIME ? await loaders.sessions(roleArn, optional) : [];
+        const sessions = await loaders.sessions(roleArn, optional);
         add(roleArn, 'IAM role', { ...links, owner: ownerTag(Role?.Tags), createdAt: Role?.CreateDate,
             sessions: sessions.length ? sessions : undefined,
             lastIssuedAt: sessions[0]?.issuedAt, sessionExpiry: sessions[0]?.expiresAt });
@@ -181,7 +180,7 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
         const name = identityArn.split('/').pop();
         const { createdTime } = await optional('Workload identity', () => core.send(new GetWorkloadIdentityCommand({ name })));
         add(identityArn, 'Workload identity', { ...links, owner: await coreOwner(identityArn), createdAt: createdTime,
-            lastIssuedAt: NHI_RUNTIME ? (await loaders.issuances(optional)).get(name) : undefined });
+            lastIssuedAt: (await loaders.issuances(optional)).get(name) });
     }
 
     async function userKeys(userArn) {
@@ -340,8 +339,8 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
     const owner = ownerTag(tags);
     const declaredCreator = tagValue(tags, 'createdby');
     const trailCreator = await creator(arn, type, optional);
-    const uses = NHI_RUNTIME && rows.size ? [...await loaders.vaultUses(optional)] : [];
-    const secretArns = NHI_RUNTIME ? [...rows.values()].map(row => row.metadata.secretArn).filter(Boolean) : [];
+    const uses = rows.size ? [...await loaders.vaultUses(optional)] : [];
+    const secretArns = [...rows.values()].map(row => row.metadata.secretArn).filter(Boolean);
     for (const secretArn of new Set(secretArns)) uses.push(...await loaders.secretUses(secretArn, optional));
     for (const row of rows.values()) {
         const { metadata } = row;
@@ -407,7 +406,7 @@ function createNhiEnrichment(timeLeft) {
                         'bedrock-identity-arn': arn, 'bedrock-owner': owner || 'Unknown',
                         'bedrock-created-by': declaredCreator || '',
                         'bedrock-cloudtrail-creator': trailCreator || '' }) });
-                if (!discoveryWarnings.length) entry.nhiRefreshAt = Date.now() + (NHI_RUNTIME ? 1 : 6) * 3600000;
+                if (!discoveryWarnings.length) entry.nhiRefreshAt = Date.now() + 3600000;
             } catch (error) {
                 console.warn('NHI enrichment deferred', entry.resourceId, error.name);
             }

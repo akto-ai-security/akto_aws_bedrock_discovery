@@ -83,7 +83,7 @@ test('one discovery record carries flat identity rows and refreshes from the man
 });
 
 test('an identity owner tag wins over the agent owner, creator tag and CloudTrail creator', async () => {
-    const { config, state, modules } = fixture({ NHI_CREATOR_HISTORY: 'true' });
+    const { config, state, modules } = fixture();
     state.tags = { CreatedBy: 'alice@example.com', Owner: 'Ops' };
     config.trailClient.send = async () => ({ Events: [{ EventName: 'CreateAgent', Resources: [{ ResourceName: agent.agentArn }], Username: 'deployer' }] });
     let message = await discover(modules, 'AGENT');
@@ -225,7 +225,7 @@ test('a linked IAM user yields hashed access and Bedrock keys without the key id
 });
 
 test('runtime discovery adds only the latest session and workload token times', async () => {
-    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const { config, modules } = fixture();
     const workload = core + 'workload-identity-directory/default/workload-identity/demo';
     const event = (eventSource, eventName, eventTime, extra) => ({ CloudTrailEvent: JSON.stringify(
         { eventSource, eventName, eventTime, awsRegion: 'us-east-1', recipientAccountId: '1', ...extra }) });
@@ -249,7 +249,7 @@ test('runtime discovery adds only the latest session and workload token times', 
 
 test('gateway identities carry the gateway and tool they belong to, and the tool secret gets its own row', async () => {
     const toolRole = role + '-tool';
-    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const { config, modules } = fixture();
     config.bedrockAgentCoreControlClient.send = async command => command.constructor.name === 'GetGatewayCommand'
         ? { ...gatewaySend(command), name: 'lab-gateway', roleArn: role + '-gateway' } : gatewaySend(command);
     config.lambdaClient.send = async () => ({ Role: toolRole, Environment: { Variables: { SECRET_ARN: secretArn } } });
@@ -321,7 +321,7 @@ test('a disabled knowledge base association is not reported', async () => {
 });
 
 test('runtime events show which role used a tool credential without ids or tokens', async () => {
-    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const { config, modules } = fixture();
     const gatewayRole = role + '-gateway';
     config.bedrockAgentCoreControlClient.send = async command => command.constructor.name === 'GetGatewayCommand'
         ? { ...gatewaySend(command), protocolType: 'MCP', roleArn: gatewayRole } : gatewaySend(command);
@@ -352,7 +352,7 @@ test('runtime events show which role used a tool credential without ids or token
 });
 
 test('only tool credentials that are secrets count as MCP server identities', async () => {
-    const { config, modules } = fixture({ NHI_RUNTIME: 'true' });
+    const { config, modules } = fixture();
     config.bedrockAgentCoreControlClient.send = async command => gatewaySend(command);
     config.lambdaClient.send = async () => ({ Role: role + '-tool', Environment: { Variables: { SECRET_ARN: secretArn } } });
     const rows = rowsOf(await discover(modules));

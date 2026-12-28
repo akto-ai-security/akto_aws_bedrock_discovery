@@ -61,7 +61,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials. No standalone IAM inventory is sent. Reads tool Lambda configuration, which can expose environment variables; only the role and exact Secrets Manager ARN references are kept. The role retains IAM credential listing permissions.
+    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials, plus runtime use from regional CloudTrail event history (who created a resource, which role fetched which secret or vault credential, latest sessions and token issuance). Grants broad management event read access. No standalone IAM inventory is sent. Reads tool Lambda configuration, which can expose environment variables; only the role and exact Secrets Manager ARN references are kept. The role retains IAM credential listing permissions.
 
   NhiAccessMode:
     Type: String
@@ -69,38 +69,25 @@ Parameters:
     AllowedValues: [ReadOnly, Scoped, FullAccess]
     Description: >-
       Only applies when NHI discovery is enabled. ReadOnly adds the AWS managed SecurityAudit policy (account-wide
-      configuration reads, no secret values or tokens) so later auto-updated code can inventory more identity types
+      configuration reads, which include Lambda environment variables and Cognito app client secrets) so later auto-updated code can inventory more identity types
       without a stack update. Scoped grants only what the current code uses; new identity types then need a stack
       update. FullAccess also gives administrative access to IAM, Secrets Manager, Bedrock, AgentCore and Lambda,
-      including secret values, role changes and code changes across regions.
+      including secret values, KMS decryption, SSM parameters, role changes and code changes across regions.
 
   NhiSecretPrefix:
     Type: String
     Default: ''
     AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
     Description: Optional name prefix that limits which customer secrets NHI discovery can read metadata for. Leave blank for all secrets in this region. Secret values are never read.
-  NhiRuntime:
-    Type: String
-    Default: 'false'
-    AllowedValues: ['true', 'false']
-    Description: Collect runtime evidence from CloudTrail event history (which role fetched which secret or vault credential in the last 7 days, latest sessions and token issuance). No tokens or secret values are requested.
   NhiTrailLogGroup:
     Type: String
     Default: ''
     AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
     Description: Optional existing CloudWatch Logs group receiving regional CloudTrail events, for accounts with more history than event lookup returns. Does not create or enable a trail.
-  NhiCreatorHistory:
-    Type: String
-    Default: 'true'
-    AllowedValues: ['true', 'false']
-    Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
   NhiFullAccess: !And [!Condition NhiEnabled, !Equals [!Ref NhiAccessMode, 'FullAccess']]
   NhiBroadRead: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiAccessMode, 'Scoped']]]
-  NhiRuntimeEnabled: !And [!Condition NhiEnabled, !Equals [!Ref NhiRuntime, 'true']]
-  NhiReadEvents: !Or [!Condition NhiHistory, !Condition NhiRuntimeEnabled]
-  NhiReadTrailLogs: !And [!Condition NhiRuntimeEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
-  NhiHistory: !And [!Condition NhiEnabled, !Equals [!Ref NhiCreatorHistory, 'true']]
+  NhiReadTrailLogs: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
   NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
@@ -191,28 +178,22 @@ Resources:
                     Action: logs:FilterLogEvents
                     Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
                   - !Ref AWS::NoValue
-                - !If
-                  - NhiReadEvents
-                  - Effect: Allow
-                    Action: cloudtrail:LookupEvents
-                    Resource: '*'
-                    Condition:
-                      StringEquals:
-                        aws:RequestedRegion: !Ref AWS::Region
-                  - !Ref AWS::NoValue
+                - Effect: Allow
+                  Action: cloudtrail:LookupEvents
+                  Resource: '*'
+                  Condition:
+                    StringEquals:
+                      aws:RequestedRegion: !Ref AWS::Region
                 - Effect: Allow
                   Action: [secretsmanager:DescribeSecret, secretsmanager:GetResourcePolicy, secretsmanager:ListSecretVersionIds]
                   Resource:
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
-                - !If
-                  - NhiRuntimeEnabled
-                  - Effect: Allow
-                    Action: logs:FilterLogEvents
-                    Resource:
-                      - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
-                      - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
-                  - !Ref AWS::NoValue
+                - Effect: Allow
+                  Action: logs:FilterLogEvents
+                  Resource:
+                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
+                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
           - !Ref AWS::NoValue
         - !If
           - NhiFullAccess
@@ -221,7 +202,8 @@ Resources:
               Version: '2012-10-17'
               Statement:
                 - Effect: Allow
-                  Action: ['iam:*', 'secretsmanager:*', 'bedrock:*', 'bedrock-agentcore:*', 'lambda:*']
+                  Action: ['iam:*', 'secretsmanager:*', 'bedrock:*', 'bedrock-agentcore:*', 'lambda:*', 'kms:Decrypt',
+                    'ssm:DescribeParameters', 'ssm:GetParameter*']
                   Resource: '*'
           - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
@@ -313,9 +295,7 @@ Resources:
           AKTO_API_KEY: !Ref AktoApiKey
           ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
           NHI_SECRET_PREFIX: !Ref NhiSecretPrefix
-          NHI_RUNTIME: !If [NhiRuntimeEnabled, 'true', 'false']
           NHI_TRAIL_LOG_GROUP: !If [NhiReadTrailLogs, !Ref NhiTrailLogGroup, '']
-          NHI_CREATOR_HISTORY: !If [NhiHistory, 'true', 'false']
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix
           MARKERS_BUCKET_NAME: !Ref MarkersBucketName
