@@ -57,38 +57,33 @@ Parameters:
     Default: 'true'
     AllowedValues: ['true', 'false']
 
-  EnableNhiDiscovery:
+  EnableNhi:
     Type: String
     Default: 'false'
-    AllowedValues: ['true', 'false']
-    Description: Enrich discovered agents, harnesses and runtimes with linked roles, gateway identities and credentials, plus runtime use from regional CloudTrail event history (who created a resource, which role fetched which secret or vault credential, latest sessions and token issuance). Grants broad management event read access. No standalone IAM inventory is sent. Reads tool Lambda configuration, which can expose environment variables; only the role and exact Secrets Manager ARN references are kept. The role retains IAM credential listing permissions.
-
-  NhiAccessMode:
-    Type: String
-    Default: ReadOnly
-    AllowedValues: [ReadOnly, Scoped, FullAccess]
+    AllowedValues: ['false', 'true', 'Scoped', 'FullAccess']
     Description: >-
-      Only applies when NHI discovery is enabled. ReadOnly adds the AWS managed SecurityAudit policy (account-wide
-      configuration reads, which include Lambda environment variables and Cognito app client secrets) so later auto-updated code can inventory more identity types
-      without a stack update. Scoped grants only what the current code uses; new identity types then need a stack
-      update. FullAccess also gives administrative access to IAM, Secrets Manager, Bedrock, AgentCore and Lambda,
-      including secret values, KMS decryption, SSM parameters, role changes and code changes across regions.
+      The only NHI switch. true discovers the identities your agents use and their runtime use from regional CloudTrail
+      event history. It READS THE VALUES of the secrets those agents use, inside this account, and sends only a SHA-256
+      fingerprint and any expiry embedded in the value. It also adds the AWS managed SecurityAudit policy (account-wide
+      configuration reads, which include Lambda environment variables and Cognito app client secrets). Scoped does the
+      same discovery with only the listed metadata permissions and never reads secret values. FullAccess is true plus
+      administrative access to IAM, Secrets Manager, Bedrock, AgentCore and Lambda, KMS decrypt and SSM parameter reads.
 
   NhiSecretPrefix:
     Type: String
     Default: ''
     AllowedPattern: '[A-Za-z0-9_+=.@/-]{0,120}'
-    Description: Optional name prefix that limits which customer secrets NHI discovery can read metadata for. Leave blank for all secrets in this region. Secret values are never read.
+    Description: Optional name prefix that limits which customer secrets NHI discovery can read metadata for. Leave blank for all secrets in this region. Also limits which secret values are read.
   NhiTrailLogGroup:
     Type: String
     Default: ''
     AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
     Description: Optional existing CloudWatch Logs group receiving regional CloudTrail events, for accounts with more history than event lookup returns. Does not create or enable a trail.
 Conditions:
-  NhiFullAccess: !And [!Condition NhiEnabled, !Equals [!Ref NhiAccessMode, 'FullAccess']]
-  NhiBroadRead: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiAccessMode, 'Scoped']]]
+  NhiFullAccess: !Equals [!Ref EnableNhi, 'FullAccess']
+  NhiReadValues: !Or [!Equals [!Ref EnableNhi, 'true'], !Condition NhiFullAccess]
   NhiReadTrailLogs: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
-  NhiEnabled: !Equals [!Ref EnableNhiDiscovery, 'true']
+  NhiEnabled: !Not [!Equals [!Ref EnableNhi, 'false']]
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
   InterceptionEnabled: !Equals [!Ref EnableGatewayInterception, 'true']
@@ -116,7 +111,7 @@ Resources:
             Action: 'sts:AssumeRole'
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
-        - !If [NhiBroadRead, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
+        - !If [NhiReadValues, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
       Policies:
         - !If
           - NhiEnabled
@@ -189,6 +184,23 @@ Resources:
                   Resource:
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
+                - !If
+                  - NhiReadValues
+                  - Effect: Allow
+                    Action: secretsmanager:GetSecretValue
+                    Resource:
+                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
+                      - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
+                  - !Ref AWS::NoValue
+                - !If
+                  - NhiReadValues
+                  - Effect: Allow
+                    Action: kms:Decrypt
+                    Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                    Condition:
+                      StringEquals:
+                        kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+                  - !Ref AWS::NoValue
                 - Effect: Allow
                   Action: logs:FilterLogEvents
                   Resource:
@@ -293,7 +305,7 @@ Resources:
         Variables:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
-          ENABLE_NHI_DISCOVERY: !Ref EnableNhiDiscovery
+          ENABLE_NHI: !Ref EnableNhi
           NHI_SECRET_PREFIX: !Ref NhiSecretPrefix
           NHI_TRAIL_LOG_GROUP: !If [NhiReadTrailLogs, !Ref NhiTrailLogGroup, '']
           LOGS_BUCKET_NAME: !Ref LogsBucketName

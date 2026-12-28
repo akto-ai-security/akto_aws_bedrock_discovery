@@ -6,11 +6,11 @@ const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand, ListAgentKnowl
 const { GetWorkloadIdentityCommand, GetApiKeyCredentialProviderCommand, GetOauth2CredentialProviderCommand, ListTagsForResourceCommand,
     ListGatewayTargetsCommand } = require('@aws-sdk/client-bedrock-agentcore-control');
 const { GetFunctionConfigurationCommand } = require('@aws-sdk/client-lambda');
-const { DescribeSecretCommand } = require('@aws-sdk/client-secrets-manager');
+const { DescribeSecretCommand, GetSecretValueCommand } = require('@aws-sdk/client-secrets-manager');
 const { listAllPages, getAgentRuntimeMetadata } = require('./traceDiscovery');
 const { getGatewayDetail, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 const { lookupHistory, trailDetail, recentSessions, secretUses, vaultUses, activityFor } = require('./nhiRuntime');
-const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_SECRET_PREFIX,
+const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_READ_VALUES, NHI_SECRET_PREFIX,
     TIME_SAFETY_MARGIN_MS, iamClient, lambdaClient, secretsClient, bedrockAgentClient,
     bedrockAgentCoreControlClient: core } = require('./config');
 
@@ -22,6 +22,8 @@ const SECRET_TYPES = ['API key', 'OAuth provider', 'Stored secret'];
 const KEY_FIELDS = ['source', 'identityName', 'identityType', 'sourceType', 'usedFor'];
 const MISSES_BEFORE_REMOVED = 2;
 const MISSES_BEFORE_FORGOTTEN = 4;
+const VALUE_HASH = 'SECRET_VALUE_SHA256';
+const CREDENTIAL_FIELDS = ['api_key_value', 'client_secret', 'clientSecret', 'access_token', 'apiKey', 'api_key', 'token'];
 
 function tagValue(tags, ...keys) {
     const entries = Array.isArray(tags) ? tags.map(t => [t.Key, t.Value]) : Object.entries(tags || {});
@@ -75,6 +77,42 @@ function allowsTool(selectors, server, target) {
 function epochSeconds(value) {
     const seconds = Math.floor(Date.parse(value) / 1000);
     return seconds > 0 && seconds <= 2147483647 ? seconds : 0;
+}
+
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+
+const inspectable = secretArn => secretArn?.startsWith(`${secretBase}bedrock-agentcore-identity!default/`) ||
+    secretArn?.startsWith(secretBase + NHI_SECRET_PREFIX);
+
+function parseJson(text) {
+    try {
+        const data = JSON.parse(text);
+        return data && typeof data === 'object' && !Array.isArray(data) ? data : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function embeddedExpiry(token, declared) {
+    const parts = token.split('.');
+    const value = declared ?? (parts.length === 3 ? parseJson(Buffer.from(parts[1], 'base64url').toString('utf8'))?.exp : undefined);
+    if (typeof value === 'string') return epochSeconds(value);
+    return Number.isSafeInteger(value) && value > 0 && value <= 2147483647 ? value : 0;
+}
+
+async function fingerprintOf(secretArn) {
+    try {
+        const { SecretString } = await secretsClient.send(new GetSecretValueCommand({ SecretId: secretArn }));
+        if (!SecretString) return;
+        const data = parseJson(SecretString);
+        const strings = Object.values(data || {}).filter(value => typeof value === 'string' && value);
+        const token = !data ? SecretString.trim()
+            : CREDENTIAL_FIELDS.map(field => data[field]).find(value => typeof value === 'string' && value) ||
+                (strings.length === 1 ? strings[0] : SecretString);
+        if (token) return { hash: sha256(token), expiresAt: embeddedExpiry(token, data?.expires_at) };
+    } catch (error) {
+        console.warn('Secret fingerprint unavailable', error.name);
+    }
 }
 
 async function workloadIssuances(optional) {
@@ -204,14 +242,13 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
     }
 
     async function secret(secretArn) {
-        const inspect = secretArn?.startsWith(`${secretBase}bedrock-agentcore-identity!default/`) ||
-            secretArn?.startsWith(secretBase + NHI_SECRET_PREFIX);
-        if (!inspect) return { secretArn };
+        if (!inspectable(secretArn)) return { secretArn };
         const data = await optional('Secret metadata', () =>
             secretsClient.send(new DescribeSecretCommand({ SecretId: secretArn })));
         return { secretArn, owner: ownerTag(data.Tags), expiresAt: tagValue(data.Tags, 'expiresat', 'tokenexpiry'),
             declaredType: tagValue(data.Tags, 'credentialtype'),
             rotationEnabled: data.RotationEnabled, secretLastRotated: data.LastRotatedDate, secretLastAccessed: data.LastAccessedDate,
+            secretLastChanged: data.LastChangedDate && new Date(data.LastChangedDate).toISOString(),
             secretNextRotation: data.NextRotationDate };
     }
 
@@ -342,6 +379,7 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
     const uses = rows.size ? [...await loaders.vaultUses(optional)] : [];
     const secretArns = [...rows.values()].map(row => row.metadata.secretArn).filter(Boolean);
     for (const secretArn of new Set(secretArns)) uses.push(...await loaders.secretUses(secretArn, optional));
+    const fingerprints = new Map();
     for (const row of rows.values()) {
         const { metadata } = row;
         const viaTool = SECRET_TYPES.includes(row.identityType) && (metadata.gateway || row.mcpServerHost);
@@ -354,25 +392,42 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
             metadata.ownerType = metadata.owner && (owner ? 'Workload owner' : 'Creator');
         }
         if (metadata.owner?.includes('@')) row.owner = { email: metadata.owner };
+        if (!NHI_READ_VALUES || !SECRET_TYPES.includes(row.identityType) || !inspectable(metadata.secretArn)) continue;
+        const previous = entry.nhiKeys?.find(key => key.source === row.source)?.fingerprint;
+        const changedAt = metadata.secretLastChanged;
+        let found = previous;
+        if (!changedAt || previous?.changedAt !== changedAt) {
+            const read = await loaders.fingerprint(metadata.secretArn);
+            if (read) found = { ...read, changedAt };
+        }
+        if (!found) continue;
+        delete metadata.secretLastAccessed;
+        row.hash = found.hash;
+        row.expiryDate ||= found.expiresAt;
+        fingerprints.set(row.source, found);
+        metadata.hashKind = VALUE_HASH;
     }
-    return { owner, declaredCreator, trailCreator, nhiIdentities: [...rows.values()], discoveryWarnings: [...warnings] };
+    return { owner, declaredCreator, trailCreator, nhiIdentities: [...rows.values()], fingerprints, discoveryWarnings: [...warnings] };
 }
 
-function trackRemovals(entry, rows, complete, arn) {
+function trackRemovals(entry, rows, fingerprints, complete, arn) {
     const current = new Set(rows.map(row => row.source));
     const removed = [];
     const known = [];
-    for (const { missed = 0, ...key } of entry.nhiKeys || []) {
+    for (const { missed = 0, fingerprint, ...key } of entry.nhiKeys || []) {
         if (current.has(key.source)) continue;
         const misses = complete ? missed + 1 : missed;
-        if (misses < MISSES_BEFORE_FORGOTTEN) known.push({ ...key, missed: misses });
+        if (misses < MISSES_BEFORE_FORGOTTEN) known.push({ ...key, fingerprint, missed: misses });
         if (complete && misses >= MISSES_BEFORE_REMOVED) {
             removed.push({ ...key, deviceId: arn, agentName: entry.resourceName, contextSource: 'AGENTIC', expiryDate: 0,
                 hash: createHash('sha256').update(key.source).digest('hex'),
                 metadata: { accountId: AWS_ACCOUNT_ID, region: AWS_REGION, hashKind: 'AWS_RESOURCE_ARN', credentialStatus: 'Removed' } });
         }
     }
-    entry.nhiKeys = [...known, ...rows.map(row => Object.fromEntries(KEY_FIELDS.map(field => [field, row[field]])))];
+    entry.nhiKeys = [...known, ...rows.map(row => ({
+        ...Object.fromEntries(KEY_FIELDS.map(field => [field, row[field]])),
+        fingerprint: fingerprints.get(row.source)
+    }))];
     return removed;
 }
 
@@ -385,7 +440,8 @@ function createNhiEnrichment(timeLeft) {
         issuances: optional => once('issuances', () => workloadIssuances(optional)),
         vaultUses: optional => once('vault', () => vaultUses(optional)),
         secretUses: (secretArn, optional) => once(secretArn, () => secretUses(secretArn, optional)),
-        sessions: (roleArn, optional) => once(roleArn, () => recentSessions(roleArn, optional))
+        sessions: (roleArn, optional) => once(roleArn, () => recentSessions(roleArn, optional)),
+        fingerprint: secretArn => once(`value:${secretArn}`, () => fingerprintOf(secretArn))
     };
     return {
         due: entry => remaining > 0 && !(entry.nhiRefreshAt > Date.now()),
@@ -395,9 +451,9 @@ function createNhiEnrichment(timeLeft) {
             remaining--;
             entry.nhiRefreshAt = Date.now() + 3600000;
             try {
-                const { owner, declaredCreator, trailCreator, nhiIdentities, discoveryWarnings } =
+                const { owner, declaredCreator, trailCreator, nhiIdentities, fingerprints, discoveryWarnings } =
                     await collect(entry, resource, arn, tags, timeLeft, loaders);
-                const removed = trackRemovals(entry, nhiIdentities, !discoveryWarnings.length, arn);
+                const removed = trackRemovals(entry, nhiIdentities, fingerprints, !discoveryWarnings.length, arn);
                 Object.assign(message, { publishToGuardrails: false,
                     requestPayload: JSON.stringify({ ...JSON.parse(message.requestPayload),
                         nhiIdentities: [...nhiIdentities, ...removed], discoveryWarnings }),

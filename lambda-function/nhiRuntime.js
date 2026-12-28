@@ -9,6 +9,7 @@ const VAULT_EVENTS = ['GetResourceApiKey', 'GetResourceOauth2Token'];
 const USE_EVENTS = ['GetSecretValue', ...VAULT_EVENTS];
 const USE_WINDOW_MS = 7 * 86400000;
 const PAGES = 5;
+const { AWS_LAMBDA_FUNCTION_NAME } = process.env;
 let nextHistoryLookup = 0;
 
 async function lookupHistory(AttributeKey, AttributeValue, optional, label, request = {}) {
@@ -51,6 +52,7 @@ async function recentSessions(roleArn, optional) {
 function usesOf(detail) {
     const roleArn = detail.userIdentity?.sessionContext?.sessionIssuer?.arn;
     if (!roleArn?.startsWith(roleBase) || !USE_EVENTS.includes(detail.eventName)) return [];
+    if (AWS_LAMBDA_FUNCTION_NAME && detail.userIdentity.arn?.endsWith(`/${AWS_LAMBDA_FUNCTION_NAME}`)) return [];
     const { secretId, resourceCredentialProviderName: provider } = detail.requestParameters || {};
     const targets = new Set((detail.resources || []).map(resource => resource.ARN));
     if (secretId) targets.add(secretId.startsWith('arn:') ? secretId : secretBase + secretId);
