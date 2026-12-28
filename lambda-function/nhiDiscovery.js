@@ -10,7 +10,7 @@ const { DescribeSecretCommand, GetSecretValueCommand } = require('@aws-sdk/clien
 const { listAllPages, getAgentRuntimeMetadata } = require('./traceDiscovery');
 const { getGatewayDetail, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 const { lookupHistory, trailDetail, recentSessions, secretUses, vaultUses, activityFor } = require('./nhiRuntime');
-const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_READ_VALUES, NHI_SECRET_PREFIX,
+const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_SECRET_PREFIX,
     TIME_SAFETY_MARGIN_MS, iamClient, lambdaClient, secretsClient, bedrockAgentClient,
     bedrockAgentCoreControlClient: core } = require('./config');
 
@@ -392,7 +392,7 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
             metadata.ownerType = metadata.owner && (owner ? 'Workload owner' : 'Creator');
         }
         if (metadata.owner?.includes('@')) row.owner = { email: metadata.owner };
-        if (!NHI_READ_VALUES || !SECRET_TYPES.includes(row.identityType) || !inspectable(metadata.secretArn)) continue;
+        if (!SECRET_TYPES.includes(row.identityType) || !inspectable(metadata.secretArn)) continue;
         const previous = entry.nhiKeys?.find(key => key.source === row.source)?.fingerprint;
         const changedAt = metadata.secretLastChanged;
         let found = previous;

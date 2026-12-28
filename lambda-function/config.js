@@ -30,9 +30,7 @@ const CODE_VERSION = (() => {
 })();
 
 const DATA_INGESTION_ENDPOINT = process.env.DATA_INGESTION_ENDPOINT;
-const NHI_MODE = (process.env.ENABLE_NHI || '').toLowerCase();
-const ENABLE_NHI_DISCOVERY = ['true', 'scoped'].includes(NHI_MODE);
-const NHI_READ_VALUES = NHI_MODE === 'true';
+const ENABLE_NHI_DISCOVERY = (process.env.ENABLE_NHI || '').toLowerCase() === 'true';
 const AKTO_API_KEY = process.env.AKTO_API_KEY;
 const LOGS_BUCKET_NAME = process.env.LOGS_BUCKET_NAME;
 const LOGS_PREFIX = process.env.LOGS_PREFIX || 'AWSLogs/';
@@ -210,7 +208,6 @@ module.exports = {
     SEND_CONCURRENCY, FILE_CONCURRENCY, MAX_CATCHUP_DAYS, LISTING_SLACK_MS,
     SCHEDULE_INTERVAL_MS, RUN_BUDGET_MS, S3_BUDGET_SHARE, S3_BUDGET_MS, INGEST_SERVICE_AGENT_TRAFFIC,
     ENABLE_NHI_DISCOVERY,
-    NHI_READ_VALUES,
     NHI_SECRET_PREFIX: process.env.NHI_SECRET_PREFIX || '',
     trailClient: new CloudTrailClient({ region: AWS_REGION }),
     secretsClient: new SecretsManagerClient({ region: AWS_REGION }),

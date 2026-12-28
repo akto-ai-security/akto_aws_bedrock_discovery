@@ -60,13 +60,13 @@ Parameters:
   EnableNhi:
     Type: String
     Default: 'false'
-    AllowedValues: ['false', 'true', 'scoped']
+    AllowedValues: ['false', 'true']
     Description: >-
       The only NHI switch. true grants this self-updating Lambda ADMINISTRATIVE ACCESS to IAM, Secrets Manager, Bedrock,
       AgentCore and Lambda, plus KMS decrypt, SSM parameter reads and the AWS managed SecurityAudit policy. It discovers
       the identities your agents use and their runtime use from regional CloudTrail event history, and READS THE VALUES
       of the secrets those agents use, inside this account, sending only a SHA-256 fingerprint and any expiry embedded
-      in the value. scoped does the same discovery with only the listed metadata permissions and never reads secret values.
+      in the value.
 
   NhiSecretPrefix:
     Type: String
@@ -79,9 +79,8 @@ Parameters:
     AllowedPattern: '[.a-zA-Z0-9_/#-]{0,512}'
     Description: Optional existing CloudWatch Logs group receiving regional CloudTrail events, for accounts with more history than event lookup returns. Does not create or enable a trail.
 Conditions:
-  NhiFullAccess: !Equals [!Ref EnableNhi, 'true']
   NhiReadTrailLogs: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
-  NhiEnabled: !Not [!Equals [!Ref EnableNhi, 'false']]
+  NhiEnabled: !Equals [!Ref EnableNhi, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
   InterceptionEnabled: !Equals [!Ref EnableGatewayInterception, 'true']
@@ -109,87 +108,10 @@ Resources:
             Action: 'sts:AssumeRole'
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
-        - !If [NhiFullAccess, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
+        - !If [NhiEnabled, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
       Policies:
         - !If
           - NhiEnabled
-          - PolicyName: AktoNhiMetadata
-            PolicyDocument:
-              Version: '2012-10-17'
-              Statement:
-                - Effect: Allow
-                  Action:
-                    - bedrock-agentcore:GetGateway
-                    - bedrock-agentcore:ListGatewayTargets
-                    - bedrock-agentcore:GetGatewayTarget
-                  Resource: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
-                - Effect: Allow
-                  Action:
-                    - bedrock-agentcore:GetApiKeyCredentialProvider
-                    - bedrock-agentcore:GetOauth2CredentialProvider
-                  Resource:
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default'
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/*'
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/*'
-                - Effect: Allow
-                  Action: [bedrock:ListAgentActionGroups, bedrock:GetAgentActionGroup, bedrock:ListAgentKnowledgeBases]
-                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
-                - Effect: Allow
-                  Action: [bedrock:GetKnowledgeBase, bedrock:ListDataSources, bedrock:GetDataSource]
-                  Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*'
-                - Effect: Allow
-                  Action: bedrock-agentcore:ListGateways
-                  Resource: '*'
-                  Condition:
-                    StringEquals:
-                      aws:RequestedRegion: !Ref AWS::Region
-                - Effect: Allow
-                  Action: bedrock-agentcore:GetWorkloadIdentity
-                  Resource:
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default'
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*'
-                - Effect: Allow
-                  Action: bedrock-agentcore:GetResourcePolicy
-                  Resource:
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*'
-                    - !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*'
-                - Effect: Allow
-                  Action: [lambda:GetPolicy, lambda:ListTags]
-                  Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
-                - Effect: Allow
-                  Action: [iam:GetUser, iam:ListAccessKeys, iam:GetAccessKeyLastUsed, iam:ListServiceSpecificCredentials]
-                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:user/*'
-                - Effect: Allow
-                  Action: iam:ListPolicyTags
-                  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/*'
-                - Effect: Allow
-                  Action: lambda:GetFunctionConfiguration
-                  Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*'
-                - !If
-                  - NhiReadTrailLogs
-                  - Effect: Allow
-                    Action: logs:FilterLogEvents
-                    Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
-                  - !Ref AWS::NoValue
-                - Effect: Allow
-                  Action: cloudtrail:LookupEvents
-                  Resource: '*'
-                  Condition:
-                    StringEquals:
-                      aws:RequestedRegion: !Ref AWS::Region
-                - Effect: Allow
-                  Action: [secretsmanager:DescribeSecret, secretsmanager:GetResourcePolicy, secretsmanager:ListSecretVersionIds]
-                  Resource:
-                    - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
-                    - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
-                - Effect: Allow
-                  Action: logs:FilterLogEvents
-                  Resource:
-                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
-                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
-          - !Ref AWS::NoValue
-        - !If
-          - NhiFullAccess
           - PolicyName: AktoNhiFullAccess
             PolicyDocument:
               Version: '2012-10-17'
@@ -198,6 +120,20 @@ Resources:
                   Action: ['iam:*', 'secretsmanager:*', 'bedrock:*', 'bedrock-agentcore:*', 'lambda:*', 'kms:Decrypt',
                     'ssm:DescribeParameters', 'ssm:GetParameter*']
                   Resource: '*'
+                - Effect: Allow
+                  Action: cloudtrail:LookupEvents
+                  Resource: '*'
+                - Effect: Allow
+                  Action: logs:FilterLogEvents
+                  Resource:
+                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
+                    - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
+                - !If
+                  - NhiReadTrailLogs
+                  - Effect: Allow
+                    Action: logs:FilterLogEvents
+                    Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${NhiTrailLogGroup}:*'
+                  - !Ref AWS::NoValue
           - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
           PolicyDocument:

@@ -166,13 +166,6 @@ test('expiry embedded in a secret value is reported', async () => {
     }
 });
 
-test('scoped never reads secret values', async () => {
-    const { modules, reads } = valueFixture({ ENABLE_NHI: 'scoped' }, () => 'lin-PRIVATE');
-    const row = keyRow(await discover(modules));
-    assert.equal(row.metadata.hashKind, 'AWS_RESOURCE_ARN');
-    assert.equal(reads.length, 0);
-});
-
 test('a value is read again only when the secret changes, and failures keep the last fingerprint', async () => {
     let value = 'lin-PRIVATE';
     let fail = false;
