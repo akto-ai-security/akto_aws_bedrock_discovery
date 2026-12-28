@@ -1,367 +1,413 @@
-const { runtimeIndex } = require('./nhiRuntime');
 const { createHash } = require('node:crypto');
-const { GetUserCommand, ListAccessKeysCommand, GetAccessKeyLastUsedCommand, ListServiceSpecificCredentialsCommand } = require('@aws-sdk/client-iam');
+const { GetRoleCommand, GetUserCommand, ListAccessKeysCommand, GetAccessKeyLastUsedCommand,
+    ListServiceSpecificCredentialsCommand } = require('@aws-sdk/client-iam');
+const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand, ListAgentKnowledgeBasesCommand, GetKnowledgeBaseCommand,
+    ListDataSourcesCommand, GetDataSourceCommand } = require('@aws-sdk/client-bedrock-agent');
+const { GetWorkloadIdentityCommand, GetApiKeyCredentialProviderCommand, GetOauth2CredentialProviderCommand, ListTagsForResourceCommand,
+    ListGatewayTargetsCommand } = require('@aws-sdk/client-bedrock-agentcore-control');
+const { GetFunctionConfigurationCommand } = require('@aws-sdk/client-lambda');
+const { DescribeSecretCommand } = require('@aws-sdk/client-secrets-manager');
 const { listAllPages, getAgentRuntimeMetadata } = require('./traceDiscovery');
-const { buildGatewayDiscoveryMessage } = require('./gatewayMessageBuilder');
-const { listAllGateways, buildGatewayProfile, mcpHostname, getGatewayDetail, listGatewayTargets, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
-const {
-    GetWorkloadIdentityCommand, GetApiKeyCredentialProviderCommand, GetOauth2CredentialProviderCommand, ListTagsForResourceCommand: CoreTags
-} = require('@aws-sdk/client-bedrock-agentcore-control');
-const { ownership, creator, knowledgeBases, actionInventory, managedPolicies, secretMetadata, resourcePolicy, lambdaMetadata } = require('./nhiMetadata');
-const { AWS_ACCOUNT_ID, AWS_REGION, NHI_RUNTIME, ENABLE_NHI_DISCOVERY, TIME_SAFETY_MARGIN_MS, iamClient, bedrockAgentCoreControlClient: core } = require('./config');
-const { getRoleSecurityProfile } = require('./iamPermissions');
+const { getGatewayDetail, getGatewayTargetDetail, extractGatewayIdFromArn } = require('./gatewayDiscovery');
+const { lookupHistory, trailDetail, recentSessions, secretUses, vaultUses, activityFor } = require('./nhiRuntime');
+const { AWS_ACCOUNT_ID, AWS_REGION, ENABLE_NHI_DISCOVERY, NHI_RUNTIME, NHI_SECRET_PREFIX, NHI_CREATOR_HISTORY,
+    TIME_SAFETY_MARGIN_MS, iamClient, lambdaClient, secretsClient, bedrockAgentClient,
+    bedrockAgentCoreControlClient: core } = require('./config');
 
-const regionAccount = AWS_REGION + ':' + AWS_ACCOUNT_ID + ':';
+const regionAccount = `${AWS_REGION}:${AWS_ACCOUNT_ID}:`;
+const coreBase = `arn:aws:bedrock-agentcore:${regionAccount}`;
+const secretBase = `arn:aws:secretsmanager:${regionAccount}secret:`;
+const vaultReference = /arn:aws:bedrock-agentcore:[a-z0-9-]+:[0-9]+:token-vault\/default\/(apikey|oauth2)credentialprovider\/[a-zA-Z0-9_.-]+/g;
+const SECRET_TYPES = ['API key', 'OAuth provider', 'Stored secret'];
+const KEY_FIELDS = ['source', 'identityName', 'identityType', 'sourceType', 'usedFor'];
+const MISSES_BEFORE_REMOVED = 2;
+const MISSES_BEFORE_FORGOTTEN = 4;
 
-function tools(mcp) {
-    const schemaTools = mcp.lambda?.toolSchema || mcp.mcpServer?.mcpToolSchema;
-    const names = (schemaTools?.inlinePayload || []).map(t => t.name);
-    names.push(...(mcp.connector?.enabled || []));
-    const schema = mcp.openApiSchema?.inlinePayload;
-    let serviceHost;
-    if (schema) {
-        try {
-            const spec = JSON.parse(schema);
-            serviceHost = mcpHostname(spec.servers?.[0]?.url) || undefined;
-            for (const path of Object.values(spec.paths || {})) {
-                for (const [verb, op] of Object.entries(path)) {
-                    if (/^(get|post|put|patch|delete|head|options)$/i.test(verb)) {
-                        names.push(verb.toUpperCase() + ' ' + (op.operationId || 'unnamed'));
-                    }
-                }
-            }
-        } catch {
-            names.push('Unparsed schema');
-        }
+function tagValue(tags, ...keys) {
+    const entries = Array.isArray(tags) ? tags.map(t => [t.Key, t.Value]) : Object.entries(tags || {});
+    for (const key of keys) {
+        const value = entries.find(([name]) => name?.toLowerCase() === key)?.[1];
+        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 160);
     }
-    return { tools: names.join(', ').slice(0, 4096) || 'Unknown', serviceHost };
 }
 
-async function linkedUser(userArn, declared, observed, optional, add) {
-    const UserName = userArn.split('/').pop();
-    if (!userArn.startsWith('arn:aws:iam::' + AWS_ACCOUNT_ID + ':user/') || !/^[a-zA-Z0-9_+=,.@-]{1,64}$/.test(UserName)) return;
-    const { User } = await optional('IAM user', () => iamClient.send(new GetUserCommand({ UserName })));
-    if (User?.Arn !== userArn) return;
-    const details = { ...ownership(User.Tags), principal: userArn };
-    async function list(Command, field, params = {}) {
-        return listAllPages(async Marker => {
-            const page = await optional(field, () => iamClient.send(new Command({ ...params, UserName, Marker })));
-            return { items: page[field], nextToken: page.IsTruncated ? page.Marker : undefined };
-        }, page => page.items);
+const ownerTag = tags => tagValue(tags, 'owner', 'owneremail', 'applicationowner', 'maintainer', 'team');
+
+function hostname(endpoint) {
+    try {
+        const url = new URL(endpoint);
+        return /^https?:$/.test(url.protocol) ? url.hostname : undefined;
+    } catch {
+        return undefined;
     }
-    const keys = await list(ListAccessKeysCommand, 'AccessKeyMetadata');
-    const serviceKeys = await list(ListServiceSpecificCredentialsCommand, 'ServiceSpecificCredentials', { ServiceName: 'bedrock.amazonaws.com' });
-    let matched = false;
-    for (const key of [...keys, ...serviceKeys]) {
-        const service = Boolean(key.ServiceSpecificCredentialId);
-        const id = service ? key.ServiceSpecificCredentialId : key.AccessKeyId;
-        if (!id || key.UserName !== UserName || (service && key.ServiceName !== 'bedrock.amazonaws.com')) continue;
-        const event = observed?.get(id);
-        if (!declared && !event) continue;
-        const last = service ? {} : (await optional('Access key activity', () =>
-            iamClient.send(new GetAccessKeyLastUsedCommand({ AccessKeyId: id })))).AccessKeyLastUsed || {};
-        const type = service ? 'Bedrock API key' : 'IAM access key';
-        const source = userArn + '#' + createHash('sha256').update(id).digest('hex');
-        add(source, type, 'AWS IAM', event ? 'CloudTrail caller' : 'Declared IAM user', {
-            ...details, credentialType: type, keyIdSuffix: id.slice(-4), credentialStatus: key.Status,
-            createdAt: key.CreateDate, credentialExpiry: key.ExpirationDate, lastUsedService: last.ServiceName,
-            lastUsedAt: last.LastUsedDate, ...event
-        });
-        if (event) matched = true;
+}
+
+function serviceHostOf(mcp) {
+    try {
+        return hostname(mcp.mcpServer?.endpoint || JSON.parse(mcp.openApiSchema?.inlinePayload || '{}').servers?.[0]?.url);
+    } catch {
+        return undefined;
     }
-    if (observed?.size && !matched) add(userArn, 'IAM user', 'AWS IAM', 'CloudTrail caller', {
-        ...details, ...[...observed.values()].sort((a,b) => b.time.localeCompare(a.time))[0]
+}
+
+function secretRefs(variables) {
+    return Object.values(variables || {}).filter(value => typeof value === 'string' && value.startsWith(secretBase) &&
+        /^[\w+=.@/-]+-[a-zA-Z0-9]{6}$/.test(value.slice(secretBase.length)));
+}
+
+function globPattern(value) {
+    return new RegExp(`^${value.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+}
+
+function allowsTool(selectors, server, target) {
+    return (selectors || []).some(selector => {
+        if (selector === '*' || selector === server) return true;
+        if (!selector.startsWith('@')) return false;
+        const [serverPattern, tool] = selector.slice(1).split('/');
+        if (!globPattern(serverPattern).test(server)) return false;
+        if (!tool || !target) return true;
+        const prefix = `${target}___`;
+        const [literal, ...wildcards] = tool.split('*');
+        return literal.startsWith(prefix) || (wildcards.length > 0 && prefix.startsWith(literal));
     });
 }
 
-async function collect(entry, resource, arn, tags, timeLeft, loadActivity) {
-    const { resourceType: type, resourceId: id, executionRoleArn: executionRole } = entry;
-    const isClassic = type === 'AGENT';
-    const isHarness = type === 'HARNESS';
-    const isRuntime = type === 'RUNTIME';
-    const warnings = new Set();
-    const gateways = [];
-    const remoteMcpServers = [];
-    const identities = new Map();
-    const targets = [];
-    const secrets = new Map();
-    async function lookupSecret(secretArn) {
-        if (!secrets.has(secretArn)) secrets.set(secretArn, await secretMetadata(secretArn, optional));
-        return secrets.get(secretArn);
+function epochSeconds(value) {
+    const seconds = Math.floor(Date.parse(value) / 1000);
+    return seconds > 0 && seconds <= 2147483647 ? seconds : 0;
+}
+
+async function workloadIssuances(optional) {
+    const latest = new Map();
+    for (const eventName of ['GetWorkloadAccessToken', 'GetWorkloadAccessTokenForJWT', 'GetWorkloadAccessTokenForUserId']) {
+        let token;
+        for (let page = 0; page < 5; page++) {
+            const { Events = [], NextToken } = await lookupHistory('EventName', eventName, optional, 'Workload token issuance', { NextToken: token });
+            for (const { eventSource, requestParameters, eventTime } of Events.map(trailDetail)) {
+                const name = requestParameters?.workloadName;
+                if (eventSource === 'bedrock-agentcore.amazonaws.com' && name && !(latest.get(name) >= eventTime)) latest.set(name, eventTime);
+            }
+            token = NextToken;
+            if (!token) break;
+        }
     }
+    return latest;
+}
+
+async function creator(arn, type, optional) {
+    if (!NHI_CREATOR_HISTORY) return;
+    const eventName = { AGENT: 'CreateAgent', HARNESS: 'CreateHarness', RUNTIME: 'CreateAgentRuntime' }[type];
+    const eventSource = type === 'AGENT' ? 'bedrock.amazonaws.com' : 'bedrock-agentcore.amazonaws.com';
+    const id = arn.split('/').pop();
+    for (const value of [arn, id]) {
+        const { Events } = await lookupHistory('ResourceName', value, optional, 'Creator history');
+        if (!Events) return;
+        const event = Events.find(e => e.EventName === eventName && e.Resources?.some(r =>
+            r.ResourceName === arn || (r.ResourceName === id && e.EventSource === eventSource)));
+        if (event?.Username) return event.Username;
+    }
+}
+
+async function collect(entry, resource, arn, tags, timeLeft, loaders) {
+    const type = entry.resourceType;
+    const warnings = new Set();
+    const rows = new Map();
+
     function hasTime() {
         if (timeLeft() > TIME_SAFETY_MARGIN_MS) return true;
         warnings.add('NHI budget exhausted');
         return false;
     }
-    async function optional(label, request, failed) {
+
+    async function optional(label, request) {
         if (!hasTime()) return {};
         try {
             return await request();
         } catch (error) {
-            warnings.add(label + ': ' + error.name);
-            return failed ? failed(error) : {};
+            warnings.add(`${label}: ${error.name}`);
+            return {};
         }
     }
-    const coreOwner = async resourceArn => ownership((await optional('AgentCore tags', () =>
-        core.send(new CoreTags({ resourceArn })))).tags);
-    const resourceOwner = ownership(tags);
-    const context = { ownership: resourceOwner };
-    function add(source, identityType, provider, evidence, details) {
-        if (!source?.includes(':' + AWS_ACCOUNT_ID + ':')) {
+
+    const coreOwner = async resourceArn => ownerTag((await optional('AgentCore tags', () =>
+        core.send(new ListTagsForResourceCommand({ resourceArn })))).tags);
+
+    function add(source, identityType, { identityName, mcpHost, owner, expiresAt, ...details } = {}) {
+        if (!source?.includes(`:${AWS_ACCOUNT_ID}:`)) {
             warnings.add('Missing or external reference');
             return;
         }
-        const binding = { evidence, knowledgeBase: details.knowledgeBase, secretReferences: details.secretReferences, functionArn: details.functionArn, gatewayArn: details.gatewayArn, targetId: details.targetId,
-            runtimeArn: details.runtimeArn, scope: details.scope, mcpHost: details.mcpHost };
-        const existing = identities.get(source);
+        const existing = rows.get(source);
         if (existing) {
-            if (details.mcpHost && !existing.mcpServerHost) {
-                existing.mcpServerHost = details.mcpHost;
-                existing.usedFor = 'MCP_SERVER';
-            }
-            existing.metadata.bindings.push(binding);
+            if (mcpHost && !existing.mcpServerHost) Object.assign(existing, { usedFor: 'MCP_SERVER', mcpServerHost: mcpHost });
             return;
         }
-        identities.set(source, {
-            source, identityName: details.keyIdSuffix ? 'Key ID …' + details.keyIdSuffix : source.split(/[/:]/).pop(), identityType,
-            sourceType: isClassic ? 'AWS_BEDROCK' : 'AWS_AGENTCORE',
-            deviceId: arn,
-            owner: details.owner && details.owner !== 'Unknown' ?
-                (details.owner.includes('@') ? { email: details.owner } : { name: details.owner }) : undefined,
-            hash: createHash('sha256').update(source).digest('hex'), contextSource: 'AGENTIC',
-            usedFor: details.mcpHost ? 'MCP_SERVER' : 'AI_AGENT',
-            mcpServerHost: details.mcpHost,
-            metadata: { accountId: AWS_ACCOUNT_ID, region: AWS_REGION, provider, evidence, bindings: [binding], hashKind: 'AWS_RESOURCE_ARN', ...details }
+        rows.set(source, {
+            source, identityName: identityName || source.split(/[/:]/).pop(), identityType,
+            sourceType: type === 'AGENT' ? 'AWS_BEDROCK' : 'AWS_AGENTCORE',
+            deviceId: arn, agentName: entry.resourceName, contextSource: 'AGENTIC',
+            hash: createHash('sha256').update(source).digest('hex'),
+            usedFor: mcpHost ? 'MCP_SERVER' : 'AI_AGENT', mcpServerHost: mcpHost,
+            expiryDate: epochSeconds(expiresAt),
+            metadata: { accountId: AWS_ACCOUNT_ID, region: AWS_REGION, hashKind: 'AWS_RESOURCE_ARN',
+                owner, ownerType: owner && 'Identity owner', ...details }
         });
     }
-    async function role(arn, evidence, details = {}) {
-        if (!arn?.startsWith('arn:aws:iam::' + AWS_ACCOUNT_ID + ':role/')) {
+
+    async function role(roleArn, links) {
+        if (!roleArn?.startsWith(`arn:aws:iam::${AWS_ACCOUNT_ID}:role/`)) {
             warnings.add('Missing or external role');
             return;
         }
-        const prefix = details.gatewayArn ? 'gateway' : isClassic ? 'bedrock' : arn === executionRole && isHarness ? 'harness' : 'runtime';
-        const summary = await optional('IAM policies', () => getRoleSecurityProfile(arn, prefix));
-        const profile = summary.nhi || {};
-        if (profile.policyReadErrors?.length) warnings.add('Incomplete role policy reads');
-        if (profile.statementsTruncated) warnings.add('Partial role statement summary');
-        const policyOwners = await managedPolicies(profile.managedPolicyArns, optional);
-        const policySecretReferences = [];
-        for (const stmt of profile.identityStatements || []) {
-            if (stmt.effect !== 'Allow' || !stmt.actions.some(a => /^(secretsmanager:|\*$)/i.test(a))) continue;
-            for (const reference of stmt.resources) {
-                if (!reference.startsWith('arn:aws:secretsmanager:' + regionAccount + 'secret:') || /[?*$]/.test(reference)) continue;
-                if (policySecretReferences.some(s => s.secretArn === reference)) continue;
-                if (policySecretReferences.length >= 10) {
-                    warnings.add('Additional policy secret references in statements');
-                    break;
-                }
-                policySecretReferences.push(await lookupSecret(reference));
-            }
-        }
-        add(arn, 'IAM role', 'AWS IAM', evidence, {
-            ...details, ...ownership(profile.roleTags), principals: profile.principals, managedPolicyArns: profile.managedPolicyArns,
-            identityStatements: profile.identityStatements, policyOwners, policySecretReferences
-        });
+        const { Role } = await optional('IAM role', () =>
+            iamClient.send(new GetRoleCommand({ RoleName: roleArn.split('/').pop() })));
+        const sessions = NHI_RUNTIME ? await loaders.sessions(roleArn, optional) : [];
+        add(roleArn, 'IAM role', { ...links, owner: ownerTag(Role?.Tags), createdAt: Role?.CreateDate,
+            sessions: sessions.length ? sessions : undefined,
+            lastIssuedAt: sessions[0]?.issuedAt, sessionExpiry: sessions[0]?.expiresAt });
     }
-    async function provider(ref, oauth, detail, evidence) {
+
+    async function functionRole(functionArn, links) {
+        if (!NHI_RUNTIME || !functionArn?.startsWith(`arn:aws:lambda:${regionAccount}function:`)) return;
+        const { Role, Environment } = await optional('Function role', () =>
+            lambdaClient.send(new GetFunctionConfigurationCommand({ FunctionName: functionArn })));
+        const secrets = secretRefs(Environment?.Variables);
+        if (Role) await role(Role, { ...links, secretArn: secrets[0] });
+        for (const secretArn of secrets) await storedSecret(secretArn, links);
+    }
+
+    async function workload(identityArn, links) {
+        if (!identityArn?.startsWith(`${coreBase}workload-identity-directory/default/`)) return;
+        const name = identityArn.split('/').pop();
+        const { createdTime } = await optional('Workload identity', () => core.send(new GetWorkloadIdentityCommand({ name })));
+        add(identityArn, 'Workload identity', { ...links, owner: await coreOwner(identityArn), createdAt: createdTime,
+            lastIssuedAt: NHI_RUNTIME ? (await loaders.issuances(optional)).get(name) : undefined });
+    }
+
+    async function userKeys(userArn) {
+        const UserName = userArn.split('/').pop();
+        if (!userArn.startsWith(`arn:aws:iam::${AWS_ACCOUNT_ID}:user/`)) return;
+        const { User } = await optional('IAM user', () => iamClient.send(new GetUserCommand({ UserName })));
+        if (User?.Arn !== userArn) return;
+        const owner = ownerTag(User.Tags);
+        const { AccessKeyMetadata = [] } = await optional('Access keys', () => iamClient.send(new ListAccessKeysCommand({ UserName })));
+        const { ServiceSpecificCredentials = [] } = await optional('Bedrock API keys', () =>
+            iamClient.send(new ListServiceSpecificCredentialsCommand({ UserName, ServiceName: 'bedrock.amazonaws.com' })));
+        for (const key of [...AccessKeyMetadata, ...ServiceSpecificCredentials]) {
+            const id = key.ServiceSpecificCredentialId || key.AccessKeyId;
+            const { AccessKeyLastUsed } = key.AccessKeyId ? await optional('Access key activity', () =>
+                iamClient.send(new GetAccessKeyLastUsedCommand({ AccessKeyId: id }))) : {};
+            add(`${userArn}#${createHash('sha256').update(id).digest('hex')}`,
+                key.ServiceSpecificCredentialId ? 'Bedrock API key' : 'IAM access key',
+                { identityName: `Key ID …${id.slice(-4)}`, owner, principal: userArn, credentialStatus: key.Status,
+                    createdAt: key.CreateDate, expiresAt: key.ExpirationDate, lastUsedAt: AccessKeyLastUsed?.LastUsedDate });
+        }
+    }
+
+    async function secret(secretArn) {
+        const inspect = secretArn?.startsWith(`${secretBase}bedrock-agentcore-identity!default/`) ||
+            secretArn?.startsWith(secretBase + NHI_SECRET_PREFIX);
+        if (!inspect) return { secretArn };
+        const data = await optional('Secret metadata', () =>
+            secretsClient.send(new DescribeSecretCommand({ SecretId: secretArn })));
+        return { secretArn, owner: ownerTag(data.Tags), expiresAt: tagValue(data.Tags, 'expiresat', 'tokenexpiry'),
+            declaredType: tagValue(data.Tags, 'credentialtype'),
+            rotationEnabled: data.RotationEnabled, secretLastRotated: data.LastRotatedDate, secretLastAccessed: data.LastAccessedDate,
+            secretNextRotation: data.NextRotationDate };
+    }
+
+    async function storedSecret(secretArn, links) {
+        if (!secretArn?.startsWith(secretBase)) return;
+        add(secretArn, 'Stored secret', { ...links, ...await secret(secretArn),
+            identityName: secretArn.slice(secretBase.length).replace(/-[a-zA-Z0-9]{6}$/, '') });
+    }
+
+    async function provider(ref, oauth, links) {
         const name = ref.providerArn.split('/').pop();
-        const Command = oauth ? GetOauth2CredentialProviderCommand : GetApiKeyCredentialProviderCommand;
-        const vault = 'arn:aws:bedrock-agentcore:' + regionAccount + 'token-vault/default/';
-        const providerPath = oauth ? 'oauth2credentialprovider/' : 'apikeycredentialprovider/';
-        if (ref.providerArn !== vault + providerPath + name) {
+        const path = oauth ? 'oauth2credentialprovider' : 'apikeycredentialprovider';
+        if (ref.providerArn !== `${coreBase}token-vault/default/${path}/${name}`) {
             warnings.add('External or unsupported credential provider');
             return;
         }
-        const data = await optional('Provider metadata', () => core.send(new Command({ name })), error => ({
-            inspection: ['AccessDeniedException', 'AccessDenied'].includes(error.name) ? 'Provider access denied' : 'Provider lookup failed'
-        }));
-        const storage = await lookupSecret((data.apiKeySecretArn || data.clientSecretArn)?.secretArn);
-        const providerOwner = await coreOwner(ref.providerArn);
-        add(ref.providerArn, oauth ? 'OAuth provider' : 'API key', 'AgentCore Identity', evidence, {
-            gatewayArn: detail.gatewayArn, targetId: detail.targetId, mcpHost: detail.mcpHost,
-            ...storage, inspection: data.inspection || storage.inspection, ...providerOwner, scope: ref.scopes?.join(', '), grantType: ref.grantType,
-            credentialType: oauth ? 'OAUTH' : 'API_KEY', credentialTypeSource: 'AgentCore provider type',
-            credentialSource: data.apiKeySecretSource || data.clientSecretSource, vendor: data.credentialProviderVendor,
-            secretPurpose: oauth ? 'OAuth client secret' : 'API key'
-        });
+        const Command = oauth ? GetOauth2CredentialProviderCommand : GetApiKeyCredentialProviderCommand;
+        const data = await optional('Provider metadata', () => core.send(new Command({ name })));
+        const stored = await secret((data.apiKeySecretArn || data.clientSecretArn)?.secretArn);
+        add(ref.providerArn, oauth ? 'OAuth provider' : 'API key',
+            { ...stored, ...links, scope: ref.scopes?.join(', '), createdAt: data.createdTime,
+                clientId: Object.values(data.oauth2ProviderConfigOutput || {})[0]?.clientId,
+                owner: await coreOwner(ref.providerArn) || stored.owner });
     }
-    await role(executionRole, type + ' execution role');
-    if (isClassic) {
-        const version = resource.agentVersion || 'DRAFT';
-        context.actionGroups = await actionInventory(id, version, optional);
-        for (const kb of await knowledgeBases(id, version, optional)) {
-            await role(kb.roleArn, 'Knowledge base service role', { knowledgeBase: kb.knowledgeBase });
-        }
-    }
-    const runtimeId = resource.environment?.agentCoreRuntimeEnvironment?.agentRuntimeId;
-    const runtime = isRuntime ? resource : runtimeId ? await getAgentRuntimeMetadata(runtimeId) : undefined;
-    if (runtimeId && !runtime) warnings.add('Harness runtime unavailable');
-    async function workload(identity, evidence, details) {
-        if (!identity?.startsWith('arn:aws:bedrock-agentcore:' + regionAccount + 'workload-identity-directory/default/')) return;
-        const result = await optional('Workload identity', () => core.send(new GetWorkloadIdentityCommand({ name: identity.split('/').pop() })));
-        add(identity, 'Workload identity', 'AgentCore Identity', evidence, {
-            ...details, ...await coreOwner(identity), createdAt: result.createdTime, updatedAt: result.lastUpdatedTime
-        });
-    }
-    if (runtime) {
-        context.runtimeArn = runtime.agentRuntimeArn || arn;
-        context.runtimePolicy = await resourcePolicy(context.runtimeArn, optional);
-        context.runtimeIdentity = runtime.workloadIdentityDetails?.workloadIdentityArn;
-        await workload(context.runtimeIdentity, 'Runtime configuration', { runtimeArn: context.runtimeArn });
-        if (runtime.roleArn && runtime.roleArn !== executionRole) await role(runtime.roleArn, 'Runtime role');
-    }
-    const gatewayTools = isHarness ? resource.tools || [] : [];
-    for (const tool of gatewayTools) {
-        if (!hasTime()) break;
-        const remote = tool.config?.remoteMcp;
-        if (remote) {
-            remoteMcpServers.push({
-                name: tool.name, host: mcpHostname(remote.url),
-                selectors: (resource.allowedTools || []).filter(s => s === '*' || s.startsWith('@' + tool.name + '/'))
-            });
-            continue;
-        }
-        const gatewayArn = tool.config?.agentCoreGateway?.gatewayArn;
-        if (!gatewayArn) continue;
-        if (!gatewayArn.startsWith('arn:aws:bedrock-agentcore:' + regionAccount + 'gateway/')) {
-            warnings.add('External gateway');
-            continue;
-        }
-        const alias = tool.name;
-        const gatewayId = extractGatewayIdFromArn(gatewayArn);
-        const g = await getGatewayDetail(gatewayId, { useCache: false });
-        const details = g?.gatewayArn === gatewayArn ? g : {};
-        if (!details.gatewayArn) warnings.add('Gateway details unavailable');
-        const mcpHost = details.protocolType === 'MCP' ? mcpHostname(details.gatewayUrl) || undefined : undefined;
-        const gateway = { mcpHost,
-            gateway: details.name || gatewayId, gatewayArn, gatewayRole: details.roleArn, gatewayOwner: (await coreOwner(gatewayArn)).owner,
-            inboundAuth: details.authorizerType, gatewayPolicy: await resourcePolicy(gatewayArn, optional),
-            gatewayIdentity: details.workloadIdentityDetails?.workloadIdentityArn
-        };
-        gateways.push({ ...gateway, alias, selectors: (resource.allowedTools || []).filter(s => s === '*' || s.startsWith('@' + alias + '/')) });
-        await workload(gateway.gatewayIdentity, 'Gateway configuration', { gatewayArn, mcpHost });
-        if (details.roleArn) await role(details.roleArn, 'Gateway service role', { gatewayArn, mcpHost });
-        const items = await listGatewayTargets(gatewayId, {
-            useCache: false, onError: error => warnings.add('Gateway targets: ' + error.name)
-        });
-        for (const item of items) {
-            if (!hasTime()) break;
-            const result = await getGatewayTargetDetail(gatewayId, item.targetId);
-            if (!result) warnings.add('Target details unavailable');
-            const target = result || item;
-            const mcp = target.targetConfiguration?.mcp || {};
-            const prefix = '@' + alias + '/' + target.name + '___';
-            const selectors = (resource.allowedTools || []).filter(s => s === '*' || s === '@' + alias + '/*' || s.startsWith(prefix));
-            const detail = {
-                gatewayArn, targetType: Object.keys(mcp)[0] || item.targetType,
-                mcpHost: mcpHostname(mcp.mcpServer?.endpoint) || undefined, connectorId: mcp.connector?.source?.connectorId,
-                target: target.name, targetId: item.targetId, status: target.status, ...tools(mcp),
-                selectors: selectors.join(', ') || 'No explicit match', functionArn: mcp.lambda?.lambdaArn,
-                authentication: (target.credentialProviderConfigurations || []).map(c => c.credentialProviderType).join(', ') || 'Unknown'
-            };
-            Object.assign(detail, await lambdaMetadata(detail.functionArn, optional));
-            targets.push(detail);
-            for (const config of target.credentialProviderConfigurations || []) {
-                const value = config.credentialProvider || {};
-                const ref = value.apiKeyCredentialProvider || value.oauthCredentialProvider;
-                if (!ref?.providerArn) continue;
-                await provider(ref, Boolean(value.oauthCredentialProvider), { ...detail, mcpHost: detail.mcpHost || mcpHost }, 'Gateway target configuration');
-            }
-        }
-    }
-    const declared = tags?.['akto:nhi-iam-user']?.trim();
-    const users = new Map();
-    if (declared) users.set(declared, new Map());
-    if (NHI_RUNTIME) {
-        for (const tool of [...(context.actionGroups || []), ...targets]) {
-            if (!tool.executionRoleArn || tool.state === 'DISABLED' || tool.selectors === 'No explicit match') continue;
-            await role(tool.executionRoleArn, 'Lambda execution role', {
-                functionArn: tool.functionArn, secretReferences: tool.secretReferences, gatewayArn: tool.gatewayArn, targetId: tool.targetId
-            });
-        }
-        const audit = await loadActivity(optional);
-        for (const asset of new Set([arn, context.runtimeArn])) {
-            for (const [user, events] of audit.callers.get(asset) || []) {
-                if (!users.has(user)) users.set(user, new Map());
-                for (const [id, event] of events) {
-                    const previous = users.get(user).get(id);
-                    if (!previous || previous.time < event.time) users.get(user).set(id, event);
+
+    await role(entry.executionRoleArn);
+    const linkedUser = tags?.['akto:nhi-iam-user']?.trim();
+    if (linkedUser) await userKeys(linkedUser);
+
+    if (type === 'AGENT') {
+        const agentId = entry.resourceId;
+        const agentVersion = resource.agentVersion || 'DRAFT';
+        const knowledgeBases = await listAllPages(nextToken => optional('Knowledge base associations', () =>
+            bedrockAgentClient.send(new ListAgentKnowledgeBasesCommand({ agentId, agentVersion, nextToken }))),
+        page => page.agentKnowledgeBaseSummaries);
+        for (const { knowledgeBaseId, knowledgeBaseState } of knowledgeBases) {
+            if (knowledgeBaseState === 'DISABLED') continue;
+            const { knowledgeBase } = await optional('Knowledge base', () =>
+                bedrockAgentClient.send(new GetKnowledgeBaseCommand({ knowledgeBaseId })));
+            if (knowledgeBase?.knowledgeBaseArn === `arn:aws:bedrock:${regionAccount}knowledge-base/${knowledgeBaseId}`) {
+                const links = { target: knowledgeBase.name };
+                await role(knowledgeBase.roleArn, links);
+                for (const store of Object.values(knowledgeBase.storageConfiguration || {})) {
+                    await storedSecret(store?.credentialsSecretArn, links);
+                }
+                const sources = await listAllPages(nextToken => optional('Knowledge base sources', () =>
+                    bedrockAgentClient.send(new ListDataSourcesCommand({ knowledgeBaseId, nextToken }))),
+                page => page.dataSourceSummaries);
+                for (const { dataSourceId } of sources) {
+                    const { dataSource } = await optional('Knowledge base source', () =>
+                        bedrockAgentClient.send(new GetDataSourceCommand({ knowledgeBaseId, dataSourceId })));
+                    for (const source of Object.values(dataSource?.dataSourceConfiguration || {})) {
+                        await storedSecret(source?.sourceConfiguration?.credentialsSecretArn, links);
+                    }
                 }
             }
         }
-        for (const warning of audit.warnings) warnings.add(warning);
-        for (const [source, row] of identities) {
-            row.metadata.bindings.push(...await audit.activity(source, optional, warnings));
+        const actionGroups = NHI_RUNTIME ? await listAllPages(nextToken => optional('Action groups', () =>
+            bedrockAgentClient.send(new ListAgentActionGroupsCommand({ agentId, agentVersion, nextToken }))),
+        page => page.actionGroupSummaries) : [];
+        for (const { actionGroupId } of actionGroups) {
+            const { agentActionGroup } = await optional('Action group details', () =>
+                bedrockAgentClient.send(new GetAgentActionGroupCommand({ agentId, agentVersion, actionGroupId })));
+            if (agentActionGroup?.actionGroupState !== 'DISABLED') await functionRole(agentActionGroup?.actionGroupExecutor?.lambda);
         }
     }
-    if (users.size > 20) warnings.add('Additional IAM callers omitted');
-    for (const [user, events] of [...users].slice(0, 20)) {
-        if (!hasTime()) break;
-        await linkedUser(user, user === declared, events, optional, add);
+
+    const runtimeId = resource.environment?.agentCoreRuntimeEnvironment?.agentRuntimeId;
+    const runtime = type === 'RUNTIME' ? resource : runtimeId && await getAgentRuntimeMetadata(runtimeId);
+    if (runtimeId && !runtime) warnings.add('Harness runtime unavailable');
+    if (runtime) {
+        await workload(runtime.workloadIdentityDetails?.workloadIdentityArn);
+        if (runtime.roleArn && runtime.roleArn !== entry.executionRoleArn) await role(runtime.roleArn);
     }
-    context.creator = await creator(arn, type, optional);
-    return { ...context, gateways, remoteMcpServers, gatewayTargets: targets,
-        nhiSchemaVersion: 1, nhiIdentities: [...identities.values()], discoveryWarnings: [...warnings] };
+
+    for (const secretArn of new Set([...secretRefs(resource.environmentVariables), ...secretRefs(runtime?.environmentVariables)])) {
+        await storedSecret(secretArn);
+    }
+
+    for (const tool of (type === 'HARNESS' && resource.tools) || []) {
+        const remote = tool.config?.remoteMcp;
+        if (remote && allowsTool(resource.allowedTools, tool.name)) {
+            const host = hostname(remote.url);
+            for (const [providerArn, kind] of Object.values(remote.headers || {}).join(' ').matchAll(vaultReference)) {
+                await provider({ providerArn }, kind === 'oauth2', { target: tool.name, serviceHost: host, mcpHost: host });
+            }
+        }
+        const gatewayArn = tool.config?.agentCoreGateway?.gatewayArn;
+        if (!gatewayArn || !hasTime()) continue;
+        if (!gatewayArn.startsWith(`${coreBase}gateway/`)) {
+            warnings.add('External gateway');
+            continue;
+        }
+        const gatewayId = extractGatewayIdFromArn(gatewayArn);
+        const found = await getGatewayDetail(gatewayId, { useCache: false });
+        const gateway = found?.gatewayArn === gatewayArn ? found : {};
+        if (!gateway.gatewayArn) warnings.add('Gateway details unavailable');
+        const gatewayHost = gateway.protocolType === 'MCP' ? hostname(gateway.gatewayUrl) : undefined;
+        const via = { gateway: gateway.name || gatewayId };
+        await workload(gateway.workloadIdentityDetails?.workloadIdentityArn, { ...via, mcpHost: gatewayHost });
+        if (gateway.roleArn) await role(gateway.roleArn, { ...via, mcpHost: gatewayHost });
+        const targets = await listAllPages(nextToken => optional('Gateway targets', () =>
+            core.send(new ListGatewayTargetsCommand({ gatewayIdentifier: gatewayId, nextToken }))), page => page.items);
+        for (const { targetId } of targets) {
+            if (!hasTime()) break;
+            const target = await getGatewayTargetDetail(gatewayId, targetId);
+            if (!target) {
+                warnings.add('Target details unavailable');
+                continue;
+            }
+            const mcp = target.targetConfiguration?.mcp || {};
+            if (!allowsTool(resource.allowedTools, tool.name, target.name)) continue;
+            const links = { ...via, target: target.name, serviceHost: serviceHostOf(mcp) };
+            await functionRole(mcp.lambda?.lambdaArn, { ...links, mcpHost: gatewayHost });
+            for (const { credentialProvider = {} } of target.credentialProviderConfigurations || []) {
+                const ref = credentialProvider.apiKeyCredentialProvider || credentialProvider.oauthCredentialProvider;
+                if (ref?.providerArn) {
+                    await provider(ref, Boolean(credentialProvider.oauthCredentialProvider),
+                        { ...links, mcpHost: hostname(mcp.mcpServer?.endpoint) || gatewayHost });
+                }
+            }
+        }
+    }
+
+    const owner = ownerTag(tags);
+    const declaredCreator = tagValue(tags, 'createdby');
+    const trailCreator = await creator(arn, type, optional);
+    const uses = NHI_RUNTIME && rows.size ? [...await loaders.vaultUses(optional)] : [];
+    const secretArns = NHI_RUNTIME ? [...rows.values()].map(row => row.metadata.secretArn).filter(Boolean) : [];
+    for (const secretArn of new Set(secretArns)) uses.push(...await loaders.secretUses(secretArn, optional));
+    for (const row of rows.values()) {
+        const { metadata } = row;
+        const viaTool = SECRET_TYPES.includes(row.identityType) && (metadata.gateway || row.mcpServerHost);
+        row.usedFor = viaTool ? 'MCP_SERVER' : 'AI_AGENT';
+        if (!viaTool) delete row.mcpServerHost;
+        const activity = activityFor(row, uses);
+        if (activity.length) metadata.activity = activity;
+        if (!metadata.owner) {
+            metadata.owner = owner || declaredCreator || trailCreator;
+            metadata.ownerType = metadata.owner && (owner ? 'Workload owner' : 'Creator');
+        }
+        if (metadata.owner?.includes('@')) row.owner = { email: metadata.owner };
+    }
+    return { owner, declaredCreator, trailCreator, nhiIdentities: [...rows.values()], discoveryWarnings: [...warnings] };
+}
+
+function trackRemovals(entry, rows, complete, arn) {
+    const current = new Set(rows.map(row => row.source));
+    const removed = [];
+    const known = [];
+    for (const { missed = 0, ...key } of entry.nhiKeys || []) {
+        if (current.has(key.source)) continue;
+        const misses = complete ? missed + 1 : missed;
+        if (misses < MISSES_BEFORE_FORGOTTEN) known.push({ ...key, missed: misses });
+        if (complete && misses >= MISSES_BEFORE_REMOVED) {
+            removed.push({ ...key, deviceId: arn, agentName: entry.resourceName, contextSource: 'AGENTIC', expiryDate: 0,
+                hash: createHash('sha256').update(key.source).digest('hex'),
+                metadata: { accountId: AWS_ACCOUNT_ID, region: AWS_REGION, hashKind: 'AWS_RESOURCE_ARN', credentialStatus: 'Removed' } });
+        }
+    }
+    entry.nhiKeys = [...known, ...rows.map(row => Object.fromEntries(KEY_FIELDS.map(field => [field, row[field]])))];
+    return removed;
 }
 
 function createNhiEnrichment(timeLeft) {
     if (!ENABLE_NHI_DISCOVERY) return;
     let remaining = 25;
-    let snapshot;
-    const loadActivity = optional => snapshot ||= runtimeIndex(optional);
+    const cache = new Map();
+    const once = (key, load) => cache.get(key) || cache.set(key, load()).get(key);
+    const loaders = {
+        issuances: optional => once('issuances', () => workloadIssuances(optional)),
+        vaultUses: optional => once('vault', () => vaultUses(optional)),
+        secretUses: (secretArn, optional) => once(secretArn, () => secretUses(secretArn, optional)),
+        sessions: (roleArn, optional) => once(roleArn, () => recentSessions(roleArn, optional))
+    };
     return {
         due: entry => remaining > 0 && !(entry.nhiRefreshAt > Date.now()),
-        async discoverGateways(entries, messages) {
-            const harnessMap = {};
-            for (const entry of Object.values(entries)) {
-                for (const id of entry.gatewayIds || []) {
-                    (harnessMap[id] ||= []).push({ harnessId: entry.resourceId, harnessName: entry.resourceName });
-                }
-            }
-            for (const { gatewayId } of await listAllGateways()) {
-                if (timeLeft() <= TIME_SAFETY_MARGIN_MS) break;
-                const key = 'gateway-' + gatewayId;
-                if (entries[key]?.nhiRefreshAt > Date.now()) continue;
-                try {
-                    const gateway = await getGatewayDetail(gatewayId, { useCache: false });
-                    if (!gateway || gateway.gatewayArn !== 'arn:aws:bedrock-agentcore:' + regionAccount + 'gateway/' + gatewayId) continue;
-                    const profile = await buildGatewayProfile(gateway, { harnessMap, useCache: false });
-                    const message = buildGatewayDiscoveryMessage(profile);
-                    message.publishToGuardrails = false;
-                    if (gateway.protocolType !== 'MCP') {
-                        const tags = JSON.parse(message.tag);
-                        delete tags['mcp-server'];
-                        message.tag = JSON.stringify(tags);
-                    }
-                    const entry = { resourceType: 'GATEWAY', resourceId: gatewayId, resourceName: profile.name,
-                        nhiRefreshAt: Date.now() + 6 * 3600000 };
-                    messages.push(message);
-                    entries[key] = entry;
-                } catch (error) {
-                    console.warn('Gateway discovery deferred', gatewayId, error.name);
-                }
-            }
-        },
         async enrich(message, entry, resource, arn, tags) {
             if (!['AGENT', 'HARNESS', 'RUNTIME'].includes(entry.resourceType)) return;
             if (remaining <= 0 || timeLeft() <= TIME_SAFETY_MARGIN_MS) return;
             remaining--;
             entry.nhiRefreshAt = Date.now() + 3600000;
             try {
-                const extra = await collect(entry, resource, arn, tags, timeLeft, loadActivity);
-                if (entry.resourceType === 'HARNESS') entry.gatewayIds = extra.gateways.map(g => extractGatewayIdFromArn(g.gatewayArn));
-                const discovery = JSON.parse(message.requestPayload);
-                const enriched = { ...message, publishToGuardrails: false,
-                    requestPayload: JSON.stringify({ ...discovery, ...extra }),
+                const { owner, declaredCreator, trailCreator, nhiIdentities, discoveryWarnings } =
+                    await collect(entry, resource, arn, tags, timeLeft, loaders);
+                const removed = trackRemovals(entry, nhiIdentities, !discoveryWarnings.length, arn);
+                Object.assign(message, { publishToGuardrails: false,
+                    requestPayload: JSON.stringify({ ...JSON.parse(message.requestPayload),
+                        nhiIdentities: [...nhiIdentities, ...removed], discoveryWarnings }),
                     tag: JSON.stringify({ ...JSON.parse(message.tag),
                         source: 'AWS_BEDROCK', 'discovery-type': 'METADATA_ONLY', 'nhi-schema': '1',
-                        'bedrock-identity-arn': arn, 'bedrock-owner': extra.ownership.owner,
-                        'bedrock-created-by': extra.ownership.declaredCreator || '',
-                        'bedrock-cloudtrail-creator': extra.creator?.principal || '' }) };
-                if (Buffer.byteLength(JSON.stringify(enriched)) > 950000) throw new RangeError('Oversized discovery');
-                Object.assign(message, enriched);
-                if (!extra.discoveryWarnings.length) entry.nhiRefreshAt = Date.now() + 6 * 3600000;
+                        'bedrock-identity-arn': arn, 'bedrock-owner': owner || 'Unknown',
+                        'bedrock-created-by': declaredCreator || '',
+                        'bedrock-cloudtrail-creator': trailCreator || '' }) });
+                if (!discoveryWarnings.length) entry.nhiRefreshAt = Date.now() + (NHI_RUNTIME ? 1 : 6) * 3600000;
             } catch (error) {
                 console.warn('NHI enrichment deferred', entry.resourceId, error.name);
             }

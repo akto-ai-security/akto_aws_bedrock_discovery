@@ -16,15 +16,6 @@ const { bedrockAgentCoreControlClient, iamClient, AWS_REGION, AWS_ACCOUNT_ID } =
 const { getRoleSecurityProfile } = require('./iamPermissions');
 const { listAllPages, listAllHarnesses, getHarnessMetadata } = require('./traceDiscovery');
 
-function mcpHostname(endpoint) {
-    try {
-        const url = new URL(endpoint);
-        return ['https:', 'http:'].includes(url.protocol) ? url.hostname : '';
-    } catch {
-        return '';
-    }
-}
-
 const gatewayDetailCache = {};
 const gatewayTargetsCache = {};
 
@@ -70,26 +61,17 @@ async function getGatewayDetail(gatewayId, { useCache = true } = {}) {
 }
 
 /** The backend MCP servers/tools a gateway fronts. Best-effort; [] on failure. */
-async function listGatewayTargets(gatewayId, { useCache = true, onError } = {}) {
+async function listGatewayTargets(gatewayId) {
     if (!gatewayId) return [];
-    if (useCache && gatewayTargetsCache[gatewayId]) return gatewayTargetsCache[gatewayId];
+    if (gatewayTargetsCache[gatewayId]) return gatewayTargetsCache[gatewayId];
     try {
         const targets = await listAllPages(
-            async (nextToken) => {
-                try {
-                    return await bedrockAgentCoreControlClient.send(new ListGatewayTargetsCommand({ gatewayIdentifier: gatewayId, nextToken }));
-                } catch (error) {
-                    if (!onError) throw error;
-                    onError(error);
-                    return {};
-                }
-            },
+            (nextToken) => bedrockAgentCoreControlClient.send(new ListGatewayTargetsCommand({ gatewayIdentifier: gatewayId, nextToken })),
             (response) => response.items
         );
-        if (useCache) gatewayTargetsCache[gatewayId] = targets;
+        gatewayTargetsCache[gatewayId] = targets;
         return targets;
     } catch (error) {
-        if (onError) onError(error);
         console.error(`⚠️ ListGatewayTargets failed for ${gatewayId}: ${error.message}`);
         return [];
     }
@@ -234,14 +216,14 @@ function gatewayHostFromUrl(gatewayUrl, gatewayId) {
  * the gateway equivalent of the metadata agents and harnesses already ship. Every
  * lookup is best-effort: a missing permission costs one attribute, not the profile.
  */
-async function buildGatewayProfile(gateway, { harnessMap = {}, useCache = true } = {}) {
+async function buildGatewayProfile(gateway, { harnessMap = {} } = {}) {
     const gatewayId = gateway.gatewayId;
     const host = gatewayHostFromUrl(gateway.gatewayUrl, gatewayId);
 
     const [awsTags, rolePolicies, targets] = await Promise.all([
         getGatewayTags(gateway.gatewayArn),
         getGatewayRolePolicies(gateway.roleArn),
-        listGatewayTargets(gatewayId, { useCache })
+        listGatewayTargets(gatewayId)
     ]);
 
     // Backend endpoints are the most security-relevant thing about a gateway: they
@@ -256,7 +238,7 @@ async function buildGatewayProfile(gateway, { harnessMap = {}, useCache = true }
             id: target.targetId,
             status: detail?.status || target.status || '',
             kind,
-            endpoint: config?.openApiSchema?.s3?.uri || mcpHostname(config?.mcpServer?.endpoint) || config?.lambda?.lambdaArn || '',
+            endpoint: config?.openApiSchema?.s3?.uri || config?.mcpServer?.endpoint || config?.lambda?.arn || '',
             credentialProvider: (detail?.credentialProviderConfigurations || [])
                 .map((c) => c.credentialProviderType).filter(Boolean).join(',')
         });
@@ -325,7 +307,7 @@ async function buildGatewayProfile(gateway, { harnessMap = {}, useCache = true }
 }
 
 module.exports = {
-    mcpHostname, listAllGateways, getGatewayDetail, listGatewayTargets, buildHarnessGatewayMap,
+    listAllGateways, getGatewayDetail, listGatewayTargets, buildHarnessGatewayMap,
     summarizeGateway, readAttachedInterceptors, extractGatewayIdFromArn,
     getGatewayTags, getGatewayTargetDetail, getGatewayRolePolicies,
     buildGatewayProfile, gatewayHostFromUrl

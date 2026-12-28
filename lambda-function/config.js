@@ -209,8 +209,6 @@ module.exports = {
     SCHEDULE_INTERVAL_MS, RUN_BUDGET_MS, S3_BUDGET_SHARE, S3_BUDGET_MS, INGEST_SERVICE_AGENT_TRAFFIC,
     ENABLE_NHI_DISCOVERY,
     NHI_RUNTIME: process.env.NHI_RUNTIME === 'true',
-    NHI_TRAIL_LOG_GROUP: process.env.NHI_TRAIL_LOG_GROUP || '',
-    NHI_DISCOVERY_ONLY: process.env.NHI_DISCOVERY_ONLY === 'true',
     NHI_SECRET_PREFIX: process.env.NHI_SECRET_PREFIX || '',
     NHI_CREATOR_HISTORY: process.env.NHI_CREATOR_HISTORY === 'true',
     trailClient: new CloudTrailClient({ region: AWS_REGION }),

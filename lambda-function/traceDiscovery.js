@@ -8,8 +8,9 @@
  * traceParser.js), so this pipeline is wired up independently in index.js.
  */
 const { ListHarnessesCommand, GetHarnessCommand, ListAgentRuntimesCommand, GetAgentRuntimeCommand, ListTagsForResourceCommand: BedrockCoreListTagsCommand } = require('@aws-sdk/client-bedrock-agentcore-control');
+const { ListAttachedRolePoliciesCommand } = require('@aws-sdk/client-iam');
 const { getRoleSecurityProfile } = require('./iamPermissions');
-const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, bedrockAgentCoreControlClient } = require('./config');
+const { AWS_REGION, AWS_ACCOUNT_ID, TIME_SAFETY_MARGIN_MS, bedrockAgentCoreControlClient, iamClient } = require('./config');
 const { buildAgentMessage } = require('./traceMessageBuilder');
 
 const harnessNameCache = {};       // role suffix -> harness name
@@ -184,7 +185,7 @@ async function addExecutionRoleAndPermissions(tags, executionRoleArn, prefix) {
 async function summarizeHarnessGateways(gatewayArns) {
     if (!gatewayArns.length) return {};
     // eslint-disable-next-line global-require
-    const { mcpHostname, getGatewayDetail, listGatewayTargets, getGatewayTargetDetail, readAttachedInterceptors, extractGatewayIdFromArn } = require('./gatewayDiscovery');
+    const { getGatewayDetail, listGatewayTargets, getGatewayTargetDetail, readAttachedInterceptors, extractGatewayIdFromArn } = require('./gatewayDiscovery');
 
     const ids = [];
     const urls = [];
@@ -218,14 +219,14 @@ async function summarizeHarnessGateways(gatewayArns) {
             for (const target of await listGatewayTargets(gatewayId)) {
                 const detail = await getGatewayTargetDetail(gatewayId, target.targetId);
                 const mcp = detail?.targetConfiguration?.mcp || {};
-                const endpoint = mcpHostname(mcp?.mcpServer?.endpoint) || mcp?.lambda?.lambdaArn || mcp?.openApiSchema?.s3?.uri || '';
+                const endpoint = mcp?.mcpServer?.endpoint || mcp?.lambda?.arn || mcp?.openApiSchema?.s3?.uri || '';
                 const name = detail?.name || target.name || target.targetId;
                 if (endpoint) endpoints.push(`${name}=${endpoint}`);
                 // An empty credential-provider list means the gateway reaches this
                 // backend unauthenticated — worth stating outright, not by omission.
                 const providers = (detail?.credentialProviderConfigurations || [])
                     .map((c) => c.credentialProviderType).filter(Boolean).join('|');
-                targetAuth.push(`${name}=${providers || (detail ? 'none' : 'unknown')}`);
+                targetAuth.push(`${name}=${providers || 'none'}`);
             }
         } catch (error) {
             console.error(`⚠️ Gateway summary failed for ${gatewayArn}: ${error.message}`);
@@ -449,7 +450,7 @@ async function discoverNewResources(discoveredAgents, timeLeft, nhi) {
             }, false);
             messages.push(message);
             discoveredAgents[key] = { resourceId: harness.harnessId, resourceType: 'HARNESS', resourceName: harness.harnessName, foundationModel, executionRoleArn: metadata.executionRoleArn || '', discoveredAt: new Date().toISOString() };
-            if (previous) discoveredAgents[key].discoveredAt = previous.discoveredAt;
+            if (previous) Object.assign(discoveredAgents[key], { discoveredAt: previous.discoveredAt, nhiKeys: previous.nhiKeys });
             if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, harnessTags);
         } catch (error) {
             console.error(`⚠️ Discovery failed for harness ${harness.harnessId}: ${error.message}`);
@@ -481,14 +482,13 @@ async function discoverNewResources(discoveredAgents, timeLeft, nhi) {
             }, false);
             messages.push(message);
             discoveredAgents[key] = { resourceId: runtime.agentRuntimeId, resourceType: 'RUNTIME', resourceName: runtime.agentRuntimeName, executionRoleArn: metadata.roleArn || '', discoveredAt: new Date().toISOString() };
-            if (previous) discoveredAgents[key].discoveredAt = previous.discoveredAt;
+            if (previous) Object.assign(discoveredAgents[key], { discoveredAt: previous.discoveredAt, nhiKeys: previous.nhiKeys });
             if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, runtimeTags);
         } catch (error) {
             console.error(`⚠️ Discovery failed for runtime ${runtime.agentRuntimeId}: ${error.message}`);
         }
     }
 
-    if (nhi?.discoverGateways) await nhi.discoverGateways(discoveredAgents, messages);
     return messages;
 }
 
