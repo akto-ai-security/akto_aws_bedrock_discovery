@@ -65,13 +65,14 @@ Parameters:
 
   NhiAccessMode:
     Type: String
-    Default: Scoped
-    AllowedValues: [Scoped, FullAccess]
+    Default: ReadOnly
+    AllowedValues: [ReadOnly, Scoped, FullAccess]
     Description: >-
-      Only applies when NHI discovery is enabled. FullAccess gives the auto-updated
-      processor administrative access to IAM, Secrets Manager, Bedrock, AgentCore
-      and Lambda, including secret values, role changes and code changes across regions.
-      The collector uses metadata and audit events in both modes.
+      Only applies when NHI discovery is enabled. ReadOnly adds the AWS managed SecurityAudit policy (account-wide
+      configuration reads, no secret values or tokens) so later auto-updated code can inventory more identity types
+      without a stack update. Scoped grants only what the current code uses; new identity types then need a stack
+      update. FullAccess also gives administrative access to IAM, Secrets Manager, Bedrock, AgentCore and Lambda,
+      including secret values, role changes and code changes across regions.
 
   NhiSecretPrefix:
     Type: String
@@ -95,6 +96,7 @@ Parameters:
     Description: When NHI is enabled, use regional CloudTrail event lookup for resource creators. Grants broad management event history read access.
 Conditions:
   NhiFullAccess: !And [!Condition NhiEnabled, !Equals [!Ref NhiAccessMode, 'FullAccess']]
+  NhiBroadRead: !And [!Condition NhiEnabled, !Not [!Equals [!Ref NhiAccessMode, 'Scoped']]]
   NhiRuntimeEnabled: !And [!Condition NhiEnabled, !Equals [!Ref NhiRuntime, 'true']]
   NhiReadEvents: !Or [!Condition NhiHistory, !Condition NhiRuntimeEnabled]
   NhiReadTrailLogs: !And [!Condition NhiRuntimeEnabled, !Not [!Equals [!Ref NhiTrailLogGroup, '']]]
@@ -127,6 +129,7 @@ Resources:
             Action: 'sts:AssumeRole'
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        - !If [NhiBroadRead, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
       Policies:
         - !If
           - NhiEnabled
@@ -205,47 +208,14 @@ Resources:
                   Resource:
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*'
                     - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NhiSecretPrefix}*'
-                - Sid: AktoNhiInventoryForLaterVersions
-                  Effect: Allow
-                  Action:
-                    - secretsmanager:ListSecrets
-                    - iam:ListUsers
-                    - iam:ListRoles
-                    - iam:ListUserTags
-                    - iam:ListRoleTags
-                    - iam:ListUserPolicies
-                    - iam:GetUserPolicy
-                    - iam:ListAttachedUserPolicies
-                    - iam:ListGroupsForUser
-                    - iam:ListOpenIDConnectProviders
-                    - iam:GetOpenIDConnectProvider
-                    - iam:ListSAMLProviders
-                    - iam:GenerateCredentialReport
-                    - iam:GetCredentialReport
-                    - iam:GenerateServiceLastAccessedDetails
-                    - iam:GetServiceLastAccessedDetails
-                    - bedrock:ListAgentVersions
-                    - bedrock:GetAgentVersion
-                    - bedrock:ListAgentAliases
-                    - bedrock:GetAgentAlias
-                    - bedrock:ListAgentCollaborators
-                    - bedrock:ListKnowledgeBases
-                    - bedrock:ListFlows
-                    - bedrock:GetFlow
-                    - bedrock-agentcore:ListApiKeyCredentialProviders
-                    - bedrock-agentcore:ListOauth2CredentialProviders
-                    - bedrock-agentcore:ListWorkloadIdentities
-                    - bedrock-agentcore:ListAgentRuntimeEndpoints
-                    - bedrock-agentcore:ListAgentRuntimeVersions
-                    - bedrock-agentcore:ListMemories
-                    - bedrock-agentcore:GetMemory
-                    - bedrock-agentcore:ListBrowsers
-                    - bedrock-agentcore:GetBrowser
-                    - bedrock-agentcore:ListCodeInterpreters
-                    - bedrock-agentcore:GetCodeInterpreter
-                    - cloudtrail:DescribeTrails
-                    - cloudtrail:GetEventSelectors
-                  Resource: '*'
+                - !If
+                  - NhiRuntimeEnabled
+                  - Effect: Allow
+                    Action: logs:FilterLogEvents
+                    Resource:
+                      - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws/spans:*'
+                      - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/bedrock-agentcore/*'
+                  - !Ref AWS::NoValue
           - !Ref AWS::NoValue
         - !If
           - NhiFullAccess
