@@ -112,7 +112,7 @@ Resources:
       Policies:
         - !If
           - NhiEnabled
-          - PolicyName: AktoNhiFullAccess
+          - PolicyName: AktoNhi
             PolicyDocument:
               Version: '2012-10-17'
               Statement:
