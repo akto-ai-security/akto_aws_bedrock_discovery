@@ -23,6 +23,7 @@ const { discoverObservabilityLogGroups, readNewLogEventsInChunks } = require('./
 const { classifyRecord, parseLogRecord, resolveTraceIdentity, resolveTraceContent, buildConversationPair } = require('./traceParser');
 const { getTraceManifest, updateTraceManifest } = require('./traceManifest');
 const { acquireRunLock } = require('./runLock');
+const { prepareRecovery, runRecovery } = require('./recovery');
 
 let traceHarnessInitialized = false;
 
@@ -254,7 +255,7 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
 
     const stats = { ...getLogStats(), ...getIdentityStats() };
     console.log(`🎉 Bedrock Agent Classic done. Files processed: ${filesDone}, failed: ${filesFailed}, deferred: ${filesDeferred}${moreToList ? ' (+ folders not yet listed)' : ''}, messages sent: ${totalSent}, checkpoint: ${position.lastTimestamp || 'unchanged'}`);
-    console.log(`📇 Traffic seen: ${stats.agentCalls} agent call(s) ingested, ${stats.serviceAgentIngested} direct model call(s) ingested, ${stats.serviceAgentCalls} dropped, ${stats.noConversation} entr(ies) with no complete exchange, ${stats.noIdentity} without a usable identity, ${stats.unparseableLines} unparseable line(s)`);
+    console.log(`📇 Traffic seen: ${stats.agentCalls} agent call(s) identified, ${stats.serviceAgentIngested} direct model call(s) identified, ${stats.serviceAgentCalls} dropped, ${stats.conversationsExtracted} exchange(s) extracted, ${stats.noConversation} entr(ies) with no complete exchange, ${stats.noIdentity} without a usable identity, ${stats.unparseableLines} unparseable line(s)`);
     console.log(`🔗 Identity resolved: ${stats.resolvedByRole} by execution role, ${stats.resolvedBySession} by session name (shared role), ${stats.serviceAgentCallers} as direct-model callers, ${stats.ambiguousSkips} skipped as ambiguous, ${stats.noPrincipal} with an unrecognised ARN`);
     if (failedMessages.length > 0) {
         console.warn(`🚫 ${failedMessages.length} message(s) were permanently rejected by AKTO and are recorded in manifest.failedMessages — they are NOT retried. requestId(s): ${failedMessages.slice(0, 5).map((m) => m.requestId).join(', ')}${failedMessages.length > 5 ? ', …' : ''}`);
@@ -416,6 +417,15 @@ exports.handler = async (event, context) => {
         }
 
         logEffectiveConfig();
+        // Capture the v4.6 boundary under the live lock. Historical work uses
+        // leftover time only and must never prevent the two live pipelines.
+        let recoveryState, recovery;
+        try {
+            recoveryState = await prepareRecovery();
+        } catch {
+            recovery = { status: 'marker_error', sent: 0 };
+            console.warn('Historical recovery marker unavailable. Continuing live work.');
+        }
         console.log(`  └─ run budget          ${(config.RUN_BUDGET_MS / 1000).toFixed(0)}s of work (schedule is ${(config.SCHEDULE_INTERVAL_MS / 60000).toFixed(0)}min; finishing inside it keeps runs from overlapping)`);
         console.log(`  └─ budget split        S3 holds up to ${(config.S3_BUDGET_MS / 1000).toFixed(0)}s (${Math.round(config.S3_BUDGET_SHARE * 100)}%), AgentCore gets the rest plus anything S3 leaves`);
 
@@ -460,6 +470,14 @@ exports.handler = async (event, context) => {
             bedrockAgentClassic.secondPass = { filesDone: s3SecondPass.filesDone, totalSent: s3SecondPass.totalSent };
             console.log(`♻️ Second pass added ${s3SecondPass.filesDone} file(s) and ${s3SecondPass.totalSent} message(s) — ${bedrockAgentClassic.filesDeferred} still deferred`);
         }
+        if (recoveryState) {
+            try {
+                recovery = await runRecovery(recoveryState, timeLeft, sendTimeLeft);
+            } catch {
+                recovery = { status: 'retry', sent: 0 };
+                console.warn('Historical recovery interrupted. Resuming from its own marker next run.');
+            }
+        }
         logMemory('end');
 
         // One structured line per run, so CloudWatch Insights can chart throughput
@@ -483,7 +501,8 @@ exports.handler = async (event, context) => {
                     ? 'lambda-timeout'
                     : (s3HasBacklog(bedrockAgentClassic) || agentCore.groupsDeferred > 0) ? 'deferred-work-remaining' : 'work-complete',
             lambdaTimeLeftMs: lambdaTimeLeft(),
-            messagesSent: bedrockAgentClassic.totalSent + agentCore.totalSent,
+            messagesSent: bedrockAgentClassic.totalSent + agentCore.totalSent + (recovery?.sent || 0),
+            ...(recovery && { recovery }),
             s3: bedrockAgentClassic,
             agentCore
         };

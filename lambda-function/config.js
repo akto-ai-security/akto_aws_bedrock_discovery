@@ -31,6 +31,8 @@ const DATA_INGESTION_ENDPOINT = process.env.DATA_INGESTION_ENDPOINT;
 const AKTO_API_KEY = process.env.AKTO_API_KEY;
 const LOGS_BUCKET_NAME = process.env.LOGS_BUCKET_NAME;
 const LOGS_PREFIX = process.env.LOGS_PREFIX || 'AWSLogs/';
+const recoveryFile = require('node:path').join(__dirname, 'RECOVERY.json');
+const RECOVERY_TARGET = require('node:fs').existsSync(recoveryFile) ? require(recoveryFile)?.target : null;
 const MARKERS_BUCKET_NAME = process.env.MARKERS_BUCKET_NAME;
 const AWS_REGION = process.env.BEDROCK_AWS_REGION || process.env.AWS_REGION;
 const AWS_ACCOUNT_ID = process.env.AWS_ACCOUNT_ID;
@@ -198,7 +200,7 @@ function validateConfig() {
 }
 
 module.exports = {
-    CODE_VERSION,
+    CODE_VERSION, RECOVERY_TARGET,
     DATA_INGESTION_ENDPOINT, AKTO_API_KEY, LOGS_BUCKET_NAME, LOGS_PREFIX, MARKERS_BUCKET_NAME,
     AWS_REGION, AWS_ACCOUNT_ID, MARKERS_PREFIX, MANIFEST_KEY, RUN_LOCK_KEY,
     SEND_BATCH_SIZE, MAX_BATCH_BYTES, MAX_TRACE_BYTES, SEND_DEADLINE_MARGIN_MS, FLUSH_THRESHOLD, TIME_SAFETY_MARGIN_MS, FETCH_TIMEOUT_MS, MAX_SEND_ATTEMPTS, LOOKBACK_DAYS,

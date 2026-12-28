@@ -1,16 +1,67 @@
 # AKTO × AWS Bedrock Integration — Release Notes
 
-> **Latest version: v4.6** (November 2026)
+> **Latest version: v4.7** (December 2026)
 > Discovers AI agents running on AWS Bedrock, sends their conversations to AKTO for security analysis, and applies AKTO guardrails in real time to AgentCore Gateway traffic. Deployed with one CloudFormation template in your own AWS account.
 
-**Latest template:** `https://lambda-code-akto-us-east-1.s3.us-east-1.amazonaws.com/unified_bedrock/v4.6/client-aws-cf-template.yaml`
+**Latest template:** `https://lambda-code-akto-us-east-1.s3.us-east-1.amazonaws.com/unified_bedrock/v4.7/client-aws-cf-template.yaml`
 
 ---
+
+## v4.7 — December 23, 2026
+
+The single-account connector can now read native Claude Messages responses
+and Claude and ConverseStream event arrays in model invocation logs. For these
+formats it combines visible text across blocks and accepts short answers.
+It excludes reasoning, signatures and tool arguments from the conversation text.
+
+The shape of the recorded response determines how it is read. Assembled
+`output.message` replies retain v4.6 behavior even on streaming operations.
+They use the first nonempty text block and the original 10-character minimum
+with an exception for explicit answer tags. Text that v4.6 kept when a token
+limit or guardrail stopped a reply is still included. An assembled reply
+with both text and a tool request can contribute a chat and a tool record.
+
+For classic Bedrock S3 logs, a supported assistant output ending in `tool_use`
+creates a synthetic `POST /bedrock/tool/<name>` in the agent's collection.
+The current output must include a safe tool name and tool ID. A request can
+be captured without reading a separately stored prompt. The sample records
+`requested` and the tool ID. It excludes arguments, command text and results.
+The synthetic HTTP status does not establish that the tool ran or succeeded.
+Check the sample headers `bedrock-operation` (`TOOL_REQUEST`),
+`bedrock-source-operation`, `bedrock-invocation-id` and `bedrock-connector-version`.
+
+Every updated installation can receive additional inventory traffic. Tool
+records bypass guardrail publication and do not create service graph nodes.
+The processor deduplicates repeated tool IDs per invocation within a log file.
+It ignores tools in input history for inventory. For native Claude responses
+and event arrays, a completed conversation requires a final reply and a
+readable user question in that invocation's input. Its trace associates tool
+calls and results using that input's history.
+
+The optional v4.7 historical recovery runs only for the selected account,
+source region and log bucket. On first activation it freezes a 72-hour window
+ending at activation, limited to files covered by the v4.6 checkpoint.
+It retries the newly supported event arrays and native responses using a
+separate progress marker. Other installations continue from their normal
+checkpoints. Check `RUN SUMMARY.recovery` for progress, skipped reads and
+rejections. The original logs and referenced bodies must still be readable.
+Delivery is at least once. An interruption between ingestion and a marker
+write can repeat a delivery.
+
+Use the processor's `RUN SUMMARY` under `s3.traffic` to distinguish
+`conversationsExtracted`, `toolSteps`, `toolRequestsExtracted`, `incompleteStreams`, `unsupportedFormats`
+and `missingUserText`. For separate S3 bodies, compare `inputBodiesFetched`
+and `outputBodiesFetched` with `missingInput`, `missingOutput`,
+`invalidBodyReferences`, `s3AccessDenied`, `s3NotFound`, `s3ReadFailures`,
+`decompressionFailures`, `invalidBodyJson` and `oversizedBodies`. The limit is
+32 MiB per detached body, both compressed and expanded. A failed body read
+skips the affected exchange. The file checkpoint can still advance.
 
 ## Release summary
 
 | Version | Released | Highlights | Template update |
 |---|---|---|---|
+| **v4.7** | Dec 23, 2026 | Claude and Converse streaming responses, tool inventory, scoped historical recovery | Optional for existing auto-updating stacks |
 | **v4.6** | Nov 2, 2026 | Large log bucket support, faster delivery, overlap protection | — |
 | **v4.5** | Sep 10, 2026 | Automatic updates, IAM permission analysis, session and token insights | Required |
 | **v4.4** | Sep 8, 2026 | Unified build, versioned releases, message quarantine, cleaner conversations | — |

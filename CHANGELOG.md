@@ -8,6 +8,30 @@ Published builds of the AKTO Bedrock integration, newest first. Builds live in
 releases are code-only. v3.x and v4.x were published in parallel during August
 (v3.x: discovery only; v4.x: with gateway guardrails) and were merged in v4.4.
 
+## v4.7 — 2026-12-23 (single-account unified, us-east-1)
+
+- Decode Claude Messages responses from InvokeModel and ordered Claude events
+  from InvokeModelWithResponseStream. Also handle ConverseStream event arrays
+  alongside assembled Converse messages. Native Claude responses and streamed
+  event arrays keep short answers and combine visible text across blocks.
+- Preserve v4.6 extraction for assembled `output.message` records, including
+  the first text block, minimum reply length, stop reasons and tool traces.
+  A tool inventory record can accompany an existing text exchange.
+- Add a synthetic `POST /bedrock/tool/<name>` inventory record for each distinct
+  tool request in a supported model output ending in `tool_use`. A tool request
+  does not establish execution. Attach the current turn's tools and results to
+  the conversation trace when a later invocation supplies the final answer.
+- Distinguish detached S3 body reads, missing content, access failures, invalid
+  JSON, incomplete streams and unsupported formats in the processor run summary.
+  Detached bodies must be in the configured logs bucket and prefix. The processor
+  limits each detached body to 32 MiB before and after decompression.
+- Update the default for new single-account stacks. Existing auto-updating
+  installations can receive the code through their configured release channel.
+  The ingestion format and live checkpoint are unchanged.
+- A v4.7 build explicitly scoped at packaging time can recover newly supported
+  responses from the previous 72 hours for one source. The recovery cursor
+  is separate from normal processing. Regular builds have recovery disabled.
+
 ## v4.6 — 2026-11-02
 
 Code only: reaches every stack through the updater, with no template change. Verified
