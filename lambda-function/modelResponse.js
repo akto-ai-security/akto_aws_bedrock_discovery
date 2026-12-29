@@ -3,6 +3,9 @@
  * same operation. Decode the body itself. Never stringify an unknown block:
  * reasoning, signatures and tool arguments can all be present alongside text.
  */
+const { addTool } = require('./toolRequest');
+const { decodeOpenAI } = require('./openAiResponse');
+
 // v4.6 read only the first nonempty text block of an assembled Converse
 // message. Keep this separate from Claude's strings and multi-block text.
 function extractTextFromContent(content) {
@@ -18,17 +21,6 @@ function extractVisibleText(content) {
         .map(b => b.text).join('');
 }
 
-// Keep only identifiers from the current assistant output. Never copy the tool
-// input or partial_json fragments into inventory, and never use a supplied name
-// as a path unless it is a single safe segment.
-function addTool(tools, block) {
-    const id = block?.toolUseId ?? block?.id;
-    const name = block?.name;
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(id)) return;
-    if (typeof name !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(name)) return;
-    if (!tools.has(id)) tools.set(id, { id, name });
-}
-
 function classify(text, reason, hasTool, tools) {
     if (reason === 'tool_use' || hasTool) {
         // A cut-off tool block (e.g. max_tokens) is not a completed request.
@@ -41,6 +33,11 @@ function classify(text, reason, hasTool, tools) {
 }
 
 function decodeModelOutput(body) {
+    const existing = decodeBedrockOutput(body);
+    return existing.status === 'unsupportedFormats' ? decodeOpenAI(body) : existing;
+}
+
+function decodeBedrockOutput(body) {
     if (body == null) return { status: 'missingOutput' };
     if (Array.isArray(body)) return decodeStream(body);
     const message = body.output?.message ?? body;
@@ -149,4 +146,4 @@ function decodeStream(events) {
     return classify(text.join(''), reason, hasTool, tools);
 }
 
-module.exports = { decodeModelOutput, extractTextFromContent, extractVisibleText };
+module.exports = { decodeModelOutput, decodeBedrockOutput, extractTextFromContent, extractVisibleText };

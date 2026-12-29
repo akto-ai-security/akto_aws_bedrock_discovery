@@ -11,7 +11,8 @@ const {
     s3Client, LOGS_BUCKET_NAME, LOGS_PREFIX, LOOKBACK_DAYS, MAX_CATCHUP_DAYS, LISTING_SLACK_MS, TIME_SAFETY_MARGIN_MS
 } = require('./config');
 const { extractConversationPairs, extractTraceData } = require('./extractors');
-const { decodeModelOutput } = require('./modelResponse');
+const { decodeModelOutput, decodeBedrockOutput } = require('./modelResponse');
+const { openAiTurn } = require('./openAiInput');
 const { buildToolMessage } = require('./messageBuilder');
 const { fetchAgentName, createStandardMessage, findResourceByArn, buildServiceAgentDiscoveryMessage } = require('./discovery');
 
@@ -26,6 +27,7 @@ const logStats = {
     conversationsExtracted: 0, toolRequestsExtracted: 0,
     toolSteps: 0, nonFinalResponses: 0, emptyResponses: 0, incompleteStreams: 0,
     missingUserText: 0, unsupportedFormats: 0,
+    chatCompletions: 0, responses: 0,
     inputBodiesFetched: 0, outputBodiesFetched: 0,
     missingInput: 0, missingOutput: 0, invalidBodyReferences: 0,
     s3AccessDenied: 0, s3NotFound: 0, s3ReadFailures: 0,
@@ -425,7 +427,7 @@ function openFullListingCursor(resume, timeLeft) {
  * log entry at a time rather than the compressed file, the whole decompressed text and
  * an array of its lines together.
  */
-async function processLogFile(bucket, key, discoveredAgents, recovery = null) {
+async function processLogFile(bucket, key, discoveredAgents, recovery = null, diagnostics) {
     const s3Object = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
 
     const messages = [];
@@ -437,7 +439,7 @@ async function processLogFile(bucket, key, discoveredAgents, recovery = null) {
         try {
             const entry = JSON.parse(line);
             if (recovery && !recovery.accept(entry)) return;
-            messages.push(...await processBedrockLogEntry(entry, discoveredAgents, recovery, seenTools));
+            messages.push(...await processBedrockLogEntry(entry, discoveredAgents, recovery, seenTools, diagnostics));
         } catch {
             if (++logStats.unparseableLines === 1) console.warn('Skipping unparseable Bedrock log line');
         }
@@ -480,7 +482,7 @@ async function appendToolRequests(messages, entry, resource, tools, seenTools) {
 }
 
 /** Turns one raw Bedrock log-entry JSON line into zero or more AKTO messages. */
-async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seenTools) {
+async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seenTools, diagnostics) {
     const messages = [];
     try {
         // Apply the same identity and opt-out checks to tool and chat records.
@@ -502,7 +504,9 @@ async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seen
             return messages;
         }
         if (recovery && !recovery.newFormat(output)) return messages;
-        const response = decodeModelOutput(output);
+        // The scoped v4.7 replay must never pick up new v4.8 formats.
+        const response = recovery ? decodeBedrockOutput(output) : decodeModelOutput(output);
+        if (response.format) logStats[response.format]++;
         if (response.tools) {
             logStats.toolSteps++;
             await appendToolRequests(messages, logEntry, resource, response.tools, seenTools);
@@ -520,7 +524,11 @@ async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seen
         logEntry.input.inputBodyJson = input;
         logEntry.output.outputBodyJson = output;
 
-        const pairs = extractConversationPairs(logEntry, reason => { logStats[reason]++; }, response);
+        const turn = response.format && response.status === 'complete' ? openAiTurn(input, response.format) : null;
+        const pairs = extractConversationPairs(logEntry, reason => {
+            logStats[reason]++;
+            if (reason === 'unsupportedFormats') diagnostics?.record(logEntry);
+        }, response, turn);
         if (pairs.length === 0) logStats.noConversation++;
         logStats.conversationsExtracted += pairs.length;
         for (const pair of pairs) {
@@ -565,7 +573,7 @@ async function processBedrockLogEntry(logEntry, discoveredAgents, recovery, seen
                 pair.botName = resource.agentName;
             }
 
-            pair.traceData = extractTraceData(logEntry, pair.botName);
+            pair.traceData = extractTraceData(logEntry, pair.botName, undefined, turn);
             messages.push(await createStandardMessage(pair));
         }
     } catch (error) {

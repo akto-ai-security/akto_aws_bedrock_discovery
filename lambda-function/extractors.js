@@ -5,6 +5,7 @@
 const { AWS_REGION, AWS_ACCOUNT_ID, MAX_TRACE_BYTES } = require('./config');
 
 const { decodeModelOutput, extractTextFromContent, extractVisibleText } = require('./modelResponse');
+const { openAiTurn } = require('./openAiInput');
 
 /** Keep v4.6's minimum length for assembled replies, except explicit answer tags. */
 function cleanAgentResponse(rawResponse, allowShort = false) {
@@ -74,19 +75,24 @@ function extractRequestMetadata(logEntry) {
  *
  * Returns an array (0 or 1 pairs) because callers iterate it.
  */
-function extractConversationPairs(logEntry, onSkip = () => {}, response = decodeModelOutput(logEntry.output?.outputBodyJson)) {
+function extractConversationPairs(logEntry, onSkip = () => {}, response = decodeModelOutput(logEntry.output?.outputBodyJson),
+    turn = response.format && openAiTurn(logEntry.input?.inputBodyJson, response.format)) {
     const skip = (reason) => {
         onSkip(reason);
         return [];
     };
     if (response.status !== 'complete') return skip(response.status);
 
-    const agentResponse = cleanAgentResponse(response.text, !response.assembled);
+    const agentResponse = response.format ? response.text : cleanAgentResponse(response.text, !response.assembled);
     if (!agentResponse) return skip('emptyResponses');
     const messages = logEntry.input?.inputBodyJson?.messages;
-    if (!Array.isArray(messages)) return skip('unsupportedFormats');
     let userMessage;
-    if (response.assembled) {
+    if (response.format) {
+        if (!turn) return skip('unsupportedFormats');
+        if (turn.question.trim()) userMessage = turn.question;
+    } else if (!Array.isArray(messages)) {
+        return skip('unsupportedFormats');
+    } else if (response.assembled) {
         // v4.6 selected the last usable question independently of the trace boundary.
         for (const message of messages) {
             if (message?.role !== 'user') continue;
@@ -115,15 +121,16 @@ function extractConversationPairs(logEntry, onSkip = () => {}, response = decode
         operation: logEntry.operation || 'Unknown',
         accountId: logEntry.accountId || AWS_ACCOUNT_ID,
         region: logEntry.region || AWS_REGION,
-        inputTokenCount: logEntry.input?.inputTokenCount || 0,
-        outputTokenCount: logEntry.output?.outputTokenCount || 0,
+        ...(response.format && { apiFormat: response.format }),
+        inputTokenCount: (logEntry.input?.inputTokenCount ?? response.inputTokens) || 0,
+        outputTokenCount: (logEntry.output?.outputTokenCount ?? response.outputTokens) || 0,
         awsMetadata: {},
         // The caller's own tags — the only route to a session id on this path.
         requestMetadata: requestMetadata.metadata,
         sessionId: requestMetadata.sessionId,
         userMessage,
         agentResponse,
-        conversationTurns: messages.length
+        conversationTurns: turn?.turns ?? messages.length
     }];
 }
 
@@ -211,10 +218,15 @@ function capTraceData(trace, maxBytes) {
  * payload and grew without bound as a session went on. Each turn's tools still reach
  * AKTO exactly once, on the message for the turn they ran in.
  */
-function extractTraceData(logEntry, botName, maxBytes = MAX_TRACE_BYTES) {
+function extractTraceData(logEntry, botName, maxBytes = MAX_TRACE_BYTES, turn) {
     try {
         const allMessages = logEntry.input?.inputBodyJson?.messages || [];
         const output = logEntry.output?.outputBodyJson;
+        if (turn === undefined) {
+            const format = decodeModelOutput(output).format;
+            if (format) turn = openAiTurn(logEntry.input?.inputBodyJson, format);
+        }
+        if (turn) return buildTrace(botName, turn.tools || [], turn.results, maxBytes);
         const assembled = Boolean(output?.output?.message);
         const resultText = assembled ? extractTextFromContent : extractVisibleText;
         const from = lastRealUserIndex(allMessages, assembled);
@@ -243,35 +255,38 @@ function extractTraceData(logEntry, botName, maxBytes = MAX_TRACE_BYTES) {
                 if (block?.toolUse) toolCalls.push(block.toolUse);
             }
         }
-        if (toolCalls.length === 0) return { executionFlow: [], toolsSummary: {} };
-
-        const tools = new Set();
-        const actions = new Set();
-        const executionFlow = [{ step: 0, type: 'agent', name: botName, action: 'orchestrate', description: 'Agent orchestrating tool calls' }];
-
-        toolCalls.forEach((item, i) => {
-            const tool = item.name || 'unknown';
-            const action = extractToolActionType(item.input);
-            const toolUseId = item.toolUseId || item.id || '';
-            executionFlow.push({ step: i + 1, type: 'tool-call', tool, action, toolUseId, result: resultsByToolUseId.get(toolUseId) || '' });
-            tools.add(tool);
-            actions.add(action);
-        });
-
-        return capTraceData({
-            executionFlow,
-            toolsSummary: {
-                agentOrchestrator: botName,
-                tools: [...tools],
-                actions: [...actions],
-                totalToolCalls: toolCalls.length,
-                executionPattern: `${botName}→${[...tools].join('→')}`
-            }
-        }, maxBytes);
+        return buildTrace(botName, toolCalls, resultsByToolUseId, maxBytes);
     } catch (error) {
         console.warn(`⚠️ Trace extraction failed: ${error.message}`);
         return { executionFlow: [], toolsSummary: {} };
     }
+}
+
+function buildTrace(botName, toolCalls, resultsByToolUseId, maxBytes) {
+    if (toolCalls.length === 0) return { executionFlow: [], toolsSummary: {} };
+    const tools = new Set();
+    const actions = new Set();
+    const executionFlow = [{ step: 0, type: 'agent', name: botName, action: 'orchestrate', description: 'Agent orchestrating tool calls' }];
+
+    toolCalls.forEach((item, i) => {
+        const tool = item.name || 'unknown';
+        const action = extractToolActionType(item.input);
+        const toolUseId = item.toolUseId || item.id || '';
+        executionFlow.push({ step: i + 1, type: 'tool-call', tool, action, toolUseId, result: resultsByToolUseId.get(toolUseId) || '' });
+        tools.add(tool);
+        actions.add(action);
+    });
+
+    return capTraceData({
+        executionFlow,
+        toolsSummary: {
+            agentOrchestrator: botName,
+            tools: [...tools],
+            actions: [...actions],
+            totalToolCalls: toolCalls.length,
+            executionPattern: `${botName}→${[...tools].join('→')}`
+        }
+    }, maxBytes);
 }
 
 module.exports = {

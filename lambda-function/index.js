@@ -14,6 +14,7 @@ const { getManifest, updateManifest } = require('./manifest');
 const { openLogFileCursor, processLogFile, resetLogStats, getLogStats } = require('./s3Logs');
 const { discoverAllNewAgents, rebuildRoleMapFromDiscoveredAgents, resetRunLogState, getIdentityStats } = require('./discovery');
 const { sendToDataIngestionService } = require('./aktoClient');
+const { createFormatDiagnostics } = require('./formatDiagnostics');
 
 const {
     discoverNewResources, initializeHarnessCache: initializeTraceHarnessCache, backfillExecutionRoleArns,
@@ -153,7 +154,7 @@ async function buildTraceMessagesForLogGroup(events, logGroup, roleNameToResourc
 }
 
 /** Bedrock Agent Classic: S3 model-invocation logs → AKTO. */
-async function runS3Pipeline(timeLeft, sendTimeLeft) {
+async function runS3Pipeline(timeLeft, sendTimeLeft, diagnostics) {
     resetLogStats();
     resetRunLogState();
     const manifest = await getManifest();
@@ -212,7 +213,8 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
             }
 
             const group = batch.slice(i, i + config.FILE_CONCURRENCY);
-            const results = await Promise.allSettled(group.map((file) => processLogFile(config.LOGS_BUCKET_NAME, file.Key, discoveredAgents)));
+            const results = await Promise.allSettled(group.map(file =>
+                processLogFile(config.LOGS_BUCKET_NAME, file.Key, discoveredAgents, null, diagnostics)));
             results.forEach((result, j) => {
                 const file = group[j];
                 if (result.status === 'fulfilled') {
@@ -429,7 +431,9 @@ exports.handler = async (event, context) => {
         console.log(`  └─ run budget          ${(config.RUN_BUDGET_MS / 1000).toFixed(0)}s of work (schedule is ${(config.SCHEDULE_INTERVAL_MS / 60000).toFixed(0)}min; finishing inside it keeps runs from overlapping)`);
         console.log(`  └─ budget split        S3 holds up to ${(config.S3_BUDGET_MS / 1000).toFixed(0)}s (${Math.round(config.S3_BUDGET_SHARE * 100)}%), AgentCore gets the rest plus anything S3 leaves`);
 
-        const bedrockAgentClassic = await timed('Bedrock Agent Classic pipeline', () => runS3Pipeline(sliceTimeLeft(config.S3_BUDGET_MS), sendTimeLeft));
+        const diagnostics = createFormatDiagnostics();
+        const bedrockAgentClassic = await timed('Bedrock Agent Classic pipeline', () =>
+            runS3Pipeline(sliceTimeLeft(config.S3_BUDGET_MS), sendTimeLeft, diagnostics));
         logMemory('after S3 pipeline');
 
         // Whatever S3 didn't use rolls over rather than being forfeited, so a run with
@@ -453,7 +457,8 @@ exports.handler = async (event, context) => {
         let s3SecondPass = null;
         if (s3HasBacklog(bedrockAgentClassic) && timeLeft() > config.TIME_SAFETY_MARGIN_MS) {
             console.log(`♻️ AgentCore finished with ${(timeLeft() / 1000).toFixed(0)}s left and S3 has ${bedrockAgentClassic.filesDeferred} file(s) deferred — returning the remaining budget to S3`);
-            s3SecondPass = await timed('Bedrock Agent Classic pipeline (second pass)', () => runS3Pipeline(timeLeft, sendTimeLeft));
+            s3SecondPass = await timed('Bedrock Agent Classic pipeline (second pass)', () =>
+                runS3Pipeline(timeLeft, sendTimeLeft, diagnostics));
             // One combined view: totals add up, and "deferred" is whatever the second
             // pass ended with, since it superseded the first pass's remainder.
             bedrockAgentClassic.filesDone += s3SecondPass.filesDone;
@@ -478,6 +483,7 @@ exports.handler = async (event, context) => {
                 console.warn('Historical recovery interrupted. Resuming from its own marker next run.');
             }
         }
+        const formatDiagnostics = await diagnostics.report(timeLeft);
         logMemory('end');
 
         // One structured line per run, so CloudWatch Insights can chart throughput
@@ -503,6 +509,7 @@ exports.handler = async (event, context) => {
             lambdaTimeLeftMs: lambdaTimeLeft(),
             messagesSent: bedrockAgentClassic.totalSent + agentCore.totalSent + (recovery?.sent || 0),
             ...(recovery && { recovery }),
+            ...(formatDiagnostics && { formatDiagnostics }),
             s3: bedrockAgentClassic,
             agentCore
         };
