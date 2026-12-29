@@ -149,7 +149,14 @@ function buildAgentMessage(data, isConversation) {
             : { 'discovery-type': 'METADATA_ONLY', 'has-conversations': 'false', ...(data.resourceType === 'AGENT' ? data.agentTags : data.harnessTags) })
     };
 
-    const path = `/model/${modelId}/${operationToPath(isConversation ? data.operation : null)}`;
+    // A native InvokeModel can return OpenAI-shaped data. Only use an
+    // OpenAI route if the operation itself identifies the compatibility API.
+    let path = `/model/${modelId}/${operationToPath(isConversation ? data.operation : null)}`;
+    if (isConversation && data.apiFormat === 'chatCompletions' && data.operation === 'ChatCompletions') {
+        path = '/openai/v1/chat/completions';
+    } else if (isConversation && data.apiFormat === 'responses' && data.operation === 'Responses') {
+        path = '/openai/v1/responses';
+    }
 
     return {
         path,

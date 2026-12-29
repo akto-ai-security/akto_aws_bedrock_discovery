@@ -39,6 +39,8 @@ APIs and `fetch`, then drive the real handlers.
 | `sending.test.js` | One message per POST, bounded by bytes and count, deadline-aware; the 64KB trace cap truncates before dropping steps |
 | `identity.test.js`, `identityActor.test.js` | The role or session resolves the agent; unowned traffic becomes a named service agent; no `GetAgent` when the manifest already knows |
 | `extraction.test.js` | Only the final exchange is emitted; a tool result is not a user question |
+| `openAi.test.js` | Chat Completions and Responses, stream completion, tool inventory, follow-up traces and native routing |
+| `formatDiagnostics.test.js` | Bedrock diagnostics stay bounded and optional. Failures leave normal deliveries and checkpoints intact |
 | `message-format.test.js` | `tag.source` and `tag['bot-name']` are always set (AKTO drops messages without them) |
 | `pipeline.test.js` | The run budget prevents overlapping invocations; S3 can't starve AgentCore |
 | `scale.test.js` | A 2-million-object bucket lists only the lookback window; files are read in LastModified order across hour folders; same-second files at a checkpoint are not skipped; overlapping runs and Lambda retries are refused; AgentCore events are processed in chunks; sending is concurrent |
@@ -59,6 +61,58 @@ restore();
 Two gotchas: `failPlan` is keyed by requestId, not POST index (otherwise a retry
 succeeds and the test lies), and `mkFiles()` is relative to `Date.now()`, so don't
 regenerate it between runs of one scenario.
+
+## Unified v4.8 candidate
+
+The S3 processor tries the existing Converse and Claude decoders first. For
+OpenAI-compatible records it selects choice zero for Chat Completions, and
+prefers the final snapshot over repeated Responses deltas. A completed
+function request creates tool inventory. A later answer can link the tool
+by ID when its own input history includes the question and the call.
+An input containing only a previous response ID and tool results increments
+`missingUserText` when the model returns an answer without a question.
+
+[Bedrock invocation logging](https://docs.aws.amazon.com/bedrock/latest/userguide/model-invocation-logging.html)
+covers `bedrock-runtime`. Verify each client and model against a delivered
+record before claiming coverage. The fixtures exercise synthetic compatibility
+operations `ChatCompletions` and `Responses`. Native invocations keep their
+original paths, even when the body follows an OpenAI format. Identity comes
+from existing Bedrock caller resolution.
+
+### Format diagnostics
+
+Check `RUN SUMMARY.s3.traffic` for the `chatCompletions`, `responses`,
+`conversationsExtracted`, `toolRequestsExtracted` and `unsupportedFormats`
+counters. Format counts include intermediate and incomplete calls.
+When eligible unknown formats occur, `RUN SUMMARY.formatDiagnostics` groups
+them by allowlisted operation, model family and response structure.
+
+Leave `BEDROCK_FORMAT_DIAGNOSTICS` unset until the authenticated receiver
+is available. The default keeps these counts local. Set it to `true` on the
+Unified processor to permit one HTTPS POST per run to the sibling route
+`/api/bedrock/diagnostics` on the configured ingestion origin. A code-only
+update does not set this environment variable. Never put Slack credentials
+in the Lambda.
+
+Example request for a synthetic unknown event sequence
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "v4.8",
+  "unsupported": [
+    { "operation": "InvokeModelWithResponseStream", "family": "claude", "shape": "events", "count": 3 }
+  ],
+  "overflow": 0
+}
+```
+
+The first 12 distinct groups are retained. Additional ungrouped records
+increment `overflow`. The processor skips the request near its deadline,
+rejects redirects and limits the attempt to 1.5 seconds. A failed attempt
+is recorded locally without retrying traffic. An `accepted` result describes
+the ingestion HTTP response only. Slack delivery and deduplication belong
+to the receiver.
 
 ## Making a change
 
