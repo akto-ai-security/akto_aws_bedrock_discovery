@@ -4,29 +4,10 @@
  */
 const { AWS_REGION, AWS_ACCOUNT_ID, MAX_TRACE_BYTES } = require('./config');
 
-/** Pulls plain text out of a Bedrock content-block (array format expected from AWS APIs). */
-function extractTextFromContent(content) {
-    // AWS Bedrock APIs always return content as array: [{text: "..."}, ...]
-    if (!Array.isArray(content)) {
-        console.warn(
-            `⚠️ Content is not array (expected array from AWS Bedrock API): ` +
-            `type=${typeof content}, value=${JSON.stringify(content).substring(0, 100)}`
-        );
-        return '';
-    }
+const { decodeModelOutput, extractTextFromContent, extractVisibleText } = require('./modelResponse');
 
-    // Find first item with text property
-    const item = content.find((c) => c.text);
-    if (!item) {
-        console.warn(`⚠️ No text found in content array. Array length: ${content.length}, items: ${JSON.stringify(content).substring(0, 100)}`);
-        return '';
-    }
-
-    return item.text;
-}
-
-/** Strips <function_calls>/<function_results> blocks and unwraps <answer> tags; drops replies shorter than 10 chars. */
-function cleanAgentResponse(rawResponse) {
+/** Keep v4.6's minimum length for assembled replies, except explicit answer tags. */
+function cleanAgentResponse(rawResponse, allowShort = false) {
     if (!rawResponse) return '';
     if (rawResponse.includes('<answer>') && rawResponse.includes('</answer>')) {
         const answer = rawResponse.substring(rawResponse.indexOf('<answer>') + 8, rawResponse.indexOf('</answer>')).trim();
@@ -36,7 +17,7 @@ function cleanAgentResponse(rawResponse) {
     if (rawResponse.includes('<thinking>') || rawResponse.includes('</thinking>')) return '';
     let cleaned = removeXMLTags(rawResponse, 'function_calls');
     cleaned = removeXMLTags(cleaned, 'function_results').trim();
-    return cleaned.length >= 10 ? cleaned : '';
+    return allowShort || cleaned.length >= 10 ? cleaned : '';
 }
 
 /** Removes a named XML tag and everything between its open/close pair. */
@@ -93,62 +74,57 @@ function extractRequestMetadata(logEntry) {
  *
  * Returns an array (0 or 1 pairs) because callers iterate it.
  */
-function extractConversationPairs(logEntry) {
-    const pairs = [];
-    try {
-        let finalAssistantResponse = '';
-        const outputMessage = logEntry.output?.outputBodyJson?.output?.message;
-        if (outputMessage?.role === 'assistant' && outputMessage.content) {
-            finalAssistantResponse = cleanAgentResponse(extractTextFromContent(outputMessage.content));
+function extractConversationPairs(logEntry, onSkip = () => {}, response = decodeModelOutput(logEntry.output?.outputBodyJson)) {
+    const skip = (reason) => {
+        onSkip(reason);
+        return [];
+    };
+    if (response.status !== 'complete') return skip(response.status);
+
+    const agentResponse = cleanAgentResponse(response.text, !response.assembled);
+    if (!agentResponse) return skip('emptyResponses');
+    const messages = logEntry.input?.inputBodyJson?.messages;
+    if (!Array.isArray(messages)) return skip('unsupportedFormats');
+    let userMessage;
+    if (response.assembled) {
+        // v4.6 selected the last usable question independently of the trace boundary.
+        for (const message of messages) {
+            if (message?.role !== 'user') continue;
+            const text = extractTextFromContent(message.content);
+            if (text.trim() && !text.includes('<function_results>')) userMessage = text;
         }
-
-        const messages = logEntry.input?.inputBodyJson?.messages || [];
-        if (messages.length === 0) return pairs;
-
-        const userMessages = messages
-            .filter((m) => m.role === 'user')
-            .map((m) => extractTextFromContent(m.content))
-            .filter((text) => text && !text.includes('<function_results>') && text.trim().length > 0);
-
-        const arn = logEntry.identity?.arn || '';
-        const requestMetadata = extractRequestMetadata(logEntry);
-        // Type detection and resource lookup now handled in s3Logs.js via discovery mappings
-        const baseFields = {
-            timestamp: logEntry.timestamp,
-            requestId: logEntry.requestId,
-            modelId: logEntry.modelId,
-            arn,
-            logType: '',
-            agentId: '',
-            harnessId: '',
-            runtimeAgentId: '',
-            harnessRoleSuffix: '',
-            harnessName: '',
-            operation: logEntry.operation || 'Unknown',
-            accountId: logEntry.accountId || AWS_ACCOUNT_ID,
-            region: logEntry.region || AWS_REGION,
-            inputTokenCount: logEntry.input?.inputTokenCount || 0,
-            outputTokenCount: logEntry.output?.outputTokenCount || 0,
-            awsMetadata: {},
-            // The caller's own tags — the only route to a session id on this path.
-            requestMetadata: requestMetadata.metadata,
-            sessionId: requestMetadata.sessionId
-        };
-
-        if (finalAssistantResponse && userMessages.length > 0) {
-            pairs.push({
-                ...baseFields,
-                userMessage: userMessages[userMessages.length - 1],
-                agentResponse: finalAssistantResponse,
-                // How much history this call carried — useful for spotting long
-                // conversations without re-sending their turns.
-                conversationTurns: messages.length
-            });
-        }
-    } catch (error) {
-        console.error(`❌ Error extracting conversation pairs: ${error.message}`);
+    } else {
+        const from = lastRealUserIndex(messages);
+        if (from >= 0) userMessage = extractVisibleText(messages[from].content);
     }
-    return pairs;
+    if (!userMessage) return skip('missingUserText');
+
+    const arn = logEntry.identity?.arn || '';
+    const requestMetadata = extractRequestMetadata(logEntry);
+    return [{
+        timestamp: logEntry.timestamp,
+        requestId: logEntry.requestId,
+        modelId: logEntry.modelId,
+        arn,
+        logType: '',
+        agentId: '',
+        harnessId: '',
+        runtimeAgentId: '',
+        harnessRoleSuffix: '',
+        harnessName: '',
+        operation: logEntry.operation || 'Unknown',
+        accountId: logEntry.accountId || AWS_ACCOUNT_ID,
+        region: logEntry.region || AWS_REGION,
+        inputTokenCount: logEntry.input?.inputTokenCount || 0,
+        outputTokenCount: logEntry.output?.outputTokenCount || 0,
+        awsMetadata: {},
+        // The caller's own tags — the only route to a session id on this path.
+        requestMetadata: requestMetadata.metadata,
+        sessionId: requestMetadata.sessionId,
+        userMessage,
+        agentResponse,
+        conversationTurns: messages.length
+    }];
 }
 
 /** Pulls an action-type label out of a tool call's input, if its schema has one — direct shape first, then one level into every input key. */
@@ -169,14 +145,20 @@ function extractToolActionType(input) {
  * report. Returns -1 when there is no such message, in which case the caller keeps
  * the whole array rather than guessing.
  */
-function lastRealUserIndex(messages) {
+function lastRealUserIndex(messages, assembled = false) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
-        if (message.role !== 'user') continue;
+        if (message?.role !== 'user') continue;
         const blocks = Array.isArray(message.content) ? message.content : [];
-        const hasText = blocks.some((b) => b && b.text !== undefined);
-        const isToolResult = blocks.some((b) => b && b.toolResult);
-        if (hasText && !isToolResult) return i;
+        if (assembled) {
+            if (blocks.some(b => b && b.text !== undefined) && !blocks.some(b => b?.toolResult)) return i;
+            continue;
+        }
+        if (blocks.some(b => b?.toolResult || b?.type === 'tool_result')) continue;
+        const text = extractVisibleText(message.content);
+        if (text.includes('<function_results>')) continue;
+        // An unsupported latest question must not be paired with an older answer's prompt.
+        return text.trim() ? i : -1;
     }
     return -1;
 }
@@ -232,27 +214,34 @@ function capTraceData(trace, maxBytes) {
 function extractTraceData(logEntry, botName, maxBytes = MAX_TRACE_BYTES) {
     try {
         const allMessages = logEntry.input?.inputBodyJson?.messages || [];
-        const from = lastRealUserIndex(allMessages);
+        const output = logEntry.output?.outputBodyJson;
+        const assembled = Boolean(output?.output?.message);
+        const resultText = assembled ? extractTextFromContent : extractVisibleText;
+        const from = lastRealUserIndex(allMessages, assembled);
         const messages = from >= 0 ? allMessages.slice(from + 1) : allMessages;
-        const stopReason = logEntry.output?.outputBodyJson?.stopReason;
 
-        const resultsByToolUseId = {};
+        // The final invocation's history carries the intermediate calls and results.
+        // Join within this turn only, never across unrelated requests or sessions.
+        const resultsByToolUseId = new Map();
+        const toolCalls = [];
         for (const message of messages) {
-            if (message.role !== 'user') continue;
-            for (const block of message.content || []) {
-                const toolResult = block?.toolResult;
-                if (toolResult?.toolUseId) {
-                    resultsByToolUseId[toolResult.toolUseId] = extractTextFromContent(toolResult.content);
+            if (!Array.isArray(message?.content)) continue;
+            for (const block of message.content) {
+                if (message.role === 'user') {
+                    const result = block?.toolResult ?? (!assembled && block?.type === 'tool_result' ? block : null);
+                    const id = result?.toolUseId ?? result?.tool_use_id;
+                    if (id) resultsByToolUseId.set(id, resultText(result.content));
+                } else if (message.role === 'assistant') {
+                    const call = block?.toolUse ?? (!assembled && block?.type === 'tool_use' ? block : null);
+                    if (call) toolCalls.push(call);
                 }
             }
         }
-
-        let toolCalls = messages
-            .filter((m) => m.role === 'assistant')
-            .flatMap((m) => (m.content || []).filter((item) => item.toolUse));
-
-        if (toolCalls.length === 0 && stopReason === 'tool_use') {
-            toolCalls = (logEntry.output?.outputBodyJson?.output?.message?.content || []).filter((item) => item.toolUse);
+        // v4.6 also traced a current tool request when there were no calls in history.
+        if (assembled && !toolCalls.length && output.stopReason === 'tool_use') {
+            for (const block of output.output.message.content || []) {
+                if (block?.toolUse) toolCalls.push(block.toolUse);
+            }
         }
         if (toolCalls.length === 0) return { executionFlow: [], toolsSummary: {} };
 
@@ -261,10 +250,10 @@ function extractTraceData(logEntry, botName, maxBytes = MAX_TRACE_BYTES) {
         const executionFlow = [{ step: 0, type: 'agent', name: botName, action: 'orchestrate', description: 'Agent orchestrating tool calls' }];
 
         toolCalls.forEach((item, i) => {
-            const tool = item.toolUse?.name || 'unknown';
-            const action = extractToolActionType(item.toolUse?.input);
-            const toolUseId = item.toolUse?.toolUseId || '';
-            executionFlow.push({ step: i + 1, type: 'tool-call', tool, action, toolUseId, result: resultsByToolUseId[toolUseId] || '' });
+            const tool = item.name || 'unknown';
+            const action = extractToolActionType(item.input);
+            const toolUseId = item.toolUseId || item.id || '';
+            executionFlow.push({ step: i + 1, type: 'tool-call', tool, action, toolUseId, result: resultsByToolUseId.get(toolUseId) || '' });
             tools.add(tool);
             actions.add(action);
         });

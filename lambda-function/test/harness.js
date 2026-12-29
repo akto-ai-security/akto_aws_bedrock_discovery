@@ -74,6 +74,15 @@ function load(state, env = {}) {
             return response;
         }
         if (String(command.input.Key).endsWith('run-lock.json')) return runLock(state, type, command.input);
+        if (String(command.input.Key).includes('/recovery/')) {
+            if (state.markerError) throw awsError(state.markerError);
+            if (type === 'PutObjectCommand') {
+                state.recovery = command.input.Body;
+                return {};
+            }
+            if (state.recovery == null) throw awsError('NoSuchKey');
+            return { Body: Readable.from([Buffer.from(state.recovery)]) };
+        }
         if (type === 'PutObjectCommand') {
             if (String(command.input.Key).includes('agentcore-tracing')) state.traceManifest = command.input.Body;
             else state.manifest = command.input.Body;
@@ -174,7 +183,8 @@ function load(state, env = {}) {
     const configPath = path.join(LAMBDA, 'config.js');
     const real = require(configPath);
     require.cache[configPath].exports = {
-        ...real, s3Client, bedrockClient, bedrockAgentClient, bedrockAgentCoreControlClient: agentCoreClient,
+        ...real, ...(state.recoveryTarget && { CODE_VERSION: 'v4.7', RECOVERY_TARGET: state.recoveryTarget }),
+        s3Client, bedrockClient, bedrockAgentClient, bedrockAgentCoreControlClient: agentCoreClient,
         cloudWatchLogsClient, iamClient,
         ...Object.fromEntries(['lambdaClient', 'secretsClient', 'trailClient'].map(name => [name, { async send() { return {}; } }]))
     };
