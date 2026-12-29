@@ -1,6 +1,5 @@
 const { createHash } = require('node:crypto');
-const { GetRoleCommand, GetUserCommand, ListAccessKeysCommand, GetAccessKeyLastUsedCommand,
-    ListServiceSpecificCredentialsCommand } = require('@aws-sdk/client-iam');
+const { GetRoleCommand } = require('@aws-sdk/client-iam');
 const { ListAgentActionGroupsCommand, GetAgentActionGroupCommand, ListAgentKnowledgeBasesCommand, GetKnowledgeBaseCommand,
     ListDataSourcesCommand, GetDataSourceCommand } = require('@aws-sdk/client-bedrock-agent');
 const { GetWorkloadIdentityCommand, GetApiKeyCredentialProviderCommand, GetOauth2CredentialProviderCommand, ListTagsForResourceCommand,
@@ -220,26 +219,6 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
             lastIssuedAt: (await loaders.issuances(optional)).get(name) });
     }
 
-    async function userKeys(userArn) {
-        const UserName = userArn.split('/').pop();
-        if (!userArn.startsWith(`arn:aws:iam::${AWS_ACCOUNT_ID}:user/`)) return;
-        const { User } = await optional('IAM user', () => iamClient.send(new GetUserCommand({ UserName })));
-        if (User?.Arn !== userArn) return;
-        const owner = ownerTag(User.Tags);
-        const { AccessKeyMetadata = [] } = await optional('Access keys', () => iamClient.send(new ListAccessKeysCommand({ UserName })));
-        const { ServiceSpecificCredentials = [] } = await optional('Bedrock API keys', () =>
-            iamClient.send(new ListServiceSpecificCredentialsCommand({ UserName, ServiceName: 'bedrock.amazonaws.com' })));
-        for (const key of [...AccessKeyMetadata, ...ServiceSpecificCredentials]) {
-            const id = key.ServiceSpecificCredentialId || key.AccessKeyId;
-            const { AccessKeyLastUsed } = key.AccessKeyId ? await optional('Access key activity', () =>
-                iamClient.send(new GetAccessKeyLastUsedCommand({ AccessKeyId: id }))) : {};
-            add(`${userArn}#${createHash('sha256').update(id).digest('hex')}`,
-                key.ServiceSpecificCredentialId ? 'Bedrock API key' : 'IAM access key',
-                { identityName: `Key ID …${id.slice(-4)}`, owner, principal: userArn, credentialStatus: key.Status,
-                    createdAt: key.CreateDate, expiresAt: key.ExpirationDate, lastUsedAt: AccessKeyLastUsed?.LastUsedDate });
-        }
-    }
-
     async function secret(secretArn) {
         if (!inspectable(secretArn)) return { secretArn };
         const data = await optional('Secret metadata', () =>
@@ -274,8 +253,6 @@ async function collect(entry, resource, arn, tags, timeLeft, loaders) {
     }
 
     await role(entry.executionRoleArn);
-    const linkedUser = tags?.['akto:nhi-iam-user']?.trim();
-    if (linkedUser) await userKeys(linkedUser);
 
     if (type === 'AGENT') {
         const agentId = entry.resourceId;

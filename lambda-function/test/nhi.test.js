@@ -188,30 +188,6 @@ test('standalone resources never receive NHI enrichment', async () => {
     }
 });
 
-test('a linked IAM user yields hashed access and Bedrock keys without the key ids', async () => {
-    const { config, modules, state } = fixture();
-    const principal = 'arn:aws:iam::1:user/client';
-    state.tags = { 'akto:nhi-iam-user': principal };
-    const original = config.iamClient.send;
-    config.iamClient.send = async command => {
-        switch (command.constructor.name) {
-            case 'GetUserCommand': return { User: { Arn: principal } };
-            case 'ListAccessKeysCommand': return { AccessKeyMetadata: [{ AccessKeyId: 'AKIAPRIVATE0001', Status: 'Inactive' }] };
-            case 'GetAccessKeyLastUsedCommand': return { AccessKeyLastUsed: { LastUsedDate: new Date('2026-02-01') } };
-            case 'ListServiceSpecificCredentialsCommand': return { ServiceSpecificCredentials: [
-                { ServiceSpecificCredentialId: 'ACCAPRIVATE0002', Status: 'Expired', ExpirationDate: new Date('2026-01-01') }] };
-            default: return original(command);
-        }
-    };
-    const message = await discover(modules, 'AGENT');
-    const keys = rowsOf(message).filter(r => r.metadata.principal);
-    assert.deepEqual(keys.map(r => [r.identityType, r.identityName]), [['IAM access key', 'Key ID …0001'], ['Bedrock API key', 'Key ID …0002']]);
-    assert.equal(keys[0].metadata.credentialStatus, 'Inactive');
-    assert.equal(keys[0].expiryDate, 0);
-    assert.equal(keys[1].expiryDate, Date.parse('2026-01-01') / 1000);
-    assert.doesNotMatch(JSON.stringify(message), /PRIVATE/);
-});
-
 test('runtime discovery adds only the latest session and workload token times', async () => {
     const { config, modules } = fixture();
     const workload = core + 'workload-identity-directory/default/workload-identity/demo';
