@@ -428,26 +428,30 @@ function buildHarnessNameToResourceMap(discoveredAgents) {
  * and returns metadata-only messages for them. Bails early on low time budget —
  * anything not yet discovered is picked up on the next invocation.
  */
-async function discoverNewResources(discoveredAgents, timeLeft) {
+async function discoverNewResources(discoveredAgents, timeLeft, nhi) {
     const messages = [];
 
     const harnesses = await listAllHarnesses();
     for (const harness of harnesses) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining harness discovery'); return messages; }
         const key = `harness-${harness.harnessId}`;
-        if (discoveredAgents[key]) continue;
+        const previous = discoveredAgents[key];
+        if (previous && !nhi?.due(previous)) continue;
         try {
             const metadata = await getHarnessMetadata(harness.harnessId);
             if (!metadata) continue;
-            let harnessTags = await fetchTagsCached(`harness-${harness.harnessId}`, () => getHarnessTags(harness.harnessId));
+            let harnessTags = nhi ? await getHarnessTags(harness.harnessId) : await fetchTagsCached(`harness-${harness.harnessId}`, () => getHarnessTags(harness.harnessId));
             if (metadata.executionRoleArn) harnessTags = await addHarnessRoleAndPermissions(harnessTags, metadata.executionRoleArn);
             const arn = metadata.arn || `arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:harness/${harness.harnessId}`;
             const foundationModel = extractHarnessModelId(metadata.model) || 'N/A';
-            messages.push(buildAgentMessage({
+            const message = buildAgentMessage({
                 ...metadata, resourceType: 'HARNESS', harnessId: harness.harnessId, harnessName: harness.harnessName, arn,
                 harnessTags, agentStatus: metadata.status || 'PREPARED', foundationModel
-            }, false));
+            }, false);
+            messages.push(message);
             discoveredAgents[key] = { resourceId: harness.harnessId, resourceType: 'HARNESS', resourceName: harness.harnessName, foundationModel, executionRoleArn: metadata.executionRoleArn || '', discoveredAt: new Date().toISOString() };
+            if (previous) Object.assign(discoveredAgents[key], { discoveredAt: previous.discoveredAt, nhiKeys: previous.nhiKeys });
+            if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, harnessTags);
         } catch (error) {
             console.error(`⚠️ Discovery failed for harness ${harness.harnessId}: ${error.message}`);
         }
@@ -457,26 +461,29 @@ async function discoverNewResources(discoveredAgents, timeLeft) {
     for (const runtime of runtimes) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining runtime discovery'); return messages; }
         const key = `runtime-${runtime.agentRuntimeId}`;
-        if (discoveredAgents[key]) continue;
-
         // A Harness's auto-provisioned runtime (named "harness_<harnessName>") is already
         // represented by that Harness's own discovery entry — skip it here.
         const harnessNameMatch = runtime.agentRuntimeName?.match(/^harness_(.+)$/);
         if (harnessNameMatch && Object.values(discoveredAgents).some((e) => e.resourceType === 'HARNESS' && e.resourceName === harnessNameMatch[1])) continue;
 
+        const previous = discoveredAgents[key];
+        if (previous && !nhi?.due(previous)) continue;
         try {
             const metadata = await getAgentRuntimeMetadata(runtime.agentRuntimeId);
             if (!metadata) continue;
             const arn = metadata.agentRuntimeArn || `arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/${runtime.agentRuntimeId}`;
-            let runtimeTags = await fetchTagsCached(`runtime-${runtime.agentRuntimeId}`, () => getAgentRuntimeTags(arn));
+            let runtimeTags = nhi ? await getAgentRuntimeTags(arn) : await fetchTagsCached(`runtime-${runtime.agentRuntimeId}`, () => getAgentRuntimeTags(arn));
             runtimeTags = await addRuntimeRoleAndPermissions(runtimeTags, metadata.roleArn);
-            messages.push(buildAgentMessage({
+            const message = buildAgentMessage({
                 resourceType: 'RUNTIME', runtimeId: runtime.agentRuntimeId, runtimeName: runtime.agentRuntimeName, arn,
                 description: metadata.description, executionRoleArn: metadata.roleArn,
                 agentStatus: metadata.status || 'UNKNOWN', createdAt: metadata.createdAt, updatedAt: metadata.lastUpdatedAt,
                 harnessTags: {}, runtimeTags
-            }, false));
+            }, false);
+            messages.push(message);
             discoveredAgents[key] = { resourceId: runtime.agentRuntimeId, resourceType: 'RUNTIME', resourceName: runtime.agentRuntimeName, executionRoleArn: metadata.roleArn || '', discoveredAt: new Date().toISOString() };
+            if (previous) Object.assign(discoveredAgents[key], { discoveredAt: previous.discoveredAt, nhiKeys: previous.nhiKeys });
+            if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, runtimeTags);
         } catch (error) {
             console.error(`⚠️ Discovery failed for runtime ${runtime.agentRuntimeId}: ${error.message}`);
         }
@@ -489,5 +496,5 @@ module.exports = {
     initializeHarnessCache, discoverNewResources, createStandardMessage,
     getHarnessName, getHarnessId, backfillExecutionRoleArns, buildRoleNameToResourceMap, buildHarnessNameToResourceMap,
     // Reused by gatewayDiscovery.js to map harnesses to the gateways they call.
-    listAllPages, listAllHarnesses, getHarnessMetadata
+    listAllPages, listAllHarnesses, getHarnessMetadata, getAgentRuntimeMetadata
 };

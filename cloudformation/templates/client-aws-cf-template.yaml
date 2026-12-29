@@ -57,7 +57,19 @@ Parameters:
     Default: 'true'
     AllowedValues: ['true', 'false']
 
+  EnableNhi:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['false', 'true']
+    Description: >-
+      The only NHI switch, ON by default; choose false to leave NHI off. true grants this self-updating Lambda ADMINISTRATIVE ACCESS to IAM, Secrets Manager, Bedrock,
+      AgentCore and Lambda, plus KMS decrypt, SSM parameter reads and the AWS managed SecurityAudit policy. It discovers
+      the identities your agents use and their runtime use from regional CloudTrail event history, and READS THE VALUES
+      of the secrets those agents use, inside this account, sending only a SHA-256 fingerprint and any expiry embedded
+      in the value.
+
 Conditions:
+  NhiEnabled: !Equals [!Ref EnableNhi, 'true']
   # Gates every interception resource. When false this stack is exactly the
   # discovery-only deployment: no interceptor, no attacher, no gateway writes.
   InterceptionEnabled: !Equals [!Ref EnableGatewayInterception, 'true']
@@ -85,7 +97,22 @@ Resources:
             Action: 'sts:AssumeRole'
       ManagedPolicyArns:
         - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        - !If [NhiEnabled, 'arn:aws:iam::aws:policy/SecurityAudit', !Ref 'AWS::NoValue']
       Policies:
+        - !If
+          - NhiEnabled
+          - PolicyName: AktoNhi
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: ['iam:*', 'secretsmanager:*', 'bedrock:*', 'bedrock-agentcore:*', 'lambda:*', 'kms:Decrypt',
+                    'ssm:DescribeParameters', 'ssm:GetParameter*']
+                  Resource: '*'
+                - Effect: Allow
+                  Action: cloudtrail:LookupEvents
+                  Resource: '*'
+          - !Ref AWS::NoValue
         - PolicyName: AktoBedrockPolicy
           PolicyDocument:
             Version: '2012-10-17'
@@ -173,6 +200,7 @@ Resources:
         Variables:
           DATA_INGESTION_ENDPOINT: !Ref DataIngestionEndpoint
           AKTO_API_KEY: !Ref AktoApiKey
+          ENABLE_NHI: !Ref EnableNhi
           LOGS_BUCKET_NAME: !Ref LogsBucketName
           LOGS_PREFIX: !Ref LogsPrefix
           MARKERS_BUCKET_NAME: !Ref MarkersBucketName
@@ -302,9 +330,6 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              # Gateway discovery + interceptor attachment. These are the only
-              # write permissions AKTO needs anywhere in this stack, and they
-              # live on this role alone — never on the discovery processor's.
               - Effect: Allow
                 Action:
                   - 'bedrock-agentcore:ListGateways'

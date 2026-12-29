@@ -10,6 +10,7 @@
  *     traceManifest.js) — a Harness/Runtime never appears in the S3 pipeline.
  */
 const config = require('./config');
+const { createNhiEnrichment } = require('./nhiDiscovery');
 const { getManifest, updateManifest } = require('./manifest');
 const { openLogFileCursor, processLogFile, resetLogStats, getLogStats } = require('./s3Logs');
 const { discoverAllNewAgents, rebuildRoleMapFromDiscoveredAgents, resetRunLogState, getIdentityStats } = require('./discovery');
@@ -175,7 +176,7 @@ async function runS3Pipeline(timeLeft, sendTimeLeft) {
     await rebuildRoleMapFromDiscoveredAgents(discoveredAgents, timeLeft);
 
     console.log('📋 Discovering agents...');
-    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft);
+    const discoveryMessages = await discoverAllNewAgents(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
     console.log(`✅ Discovery: ${discoveryMessages.length} new resource(s) found`);
 
     if (discoveryMessages.length > 0) {
@@ -282,7 +283,7 @@ async function runAgentCorePipeline(timeLeft, sendTimeLeft) {
     let totalSent = 0;
 
     console.log('📋 Discovering AgentCore harnesses/runtimes...');
-    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft);
+    const discoveryMessages = await discoverNewResources(discoveredAgents, timeLeft, createNhiEnrichment(timeLeft));
     console.log(`✅ AgentCore discovery: ${discoveryMessages.length} new resource(s) found`);
     if (discoveryMessages.length > 0) {
         totalSent += await flushTrace(discoveryMessages, discoveredAgents, logGroupCheckpoints, sendTimeLeft);

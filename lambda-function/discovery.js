@@ -241,21 +241,23 @@ function buildServiceAgentDiscoveryMessage(resource, logEntry) {
  * running low — anything not yet discovered stays absent from `discoveredAgents`,
  * so it's picked up automatically on the next invocation.
  */
-async function discoverAllNewAgents(discoveredAgents, timeLeft) {
+async function discoverAllNewAgents(discoveredAgents, timeLeft, nhi) {
     const messages = [];
 
     const agents = await listAllAgents();
     for (const agent of agents) {
         if (timeLeft() < TIME_SAFETY_MARGIN_MS) { console.warn('⏱️ Time budget low — deferring remaining agent discovery'); return messages; }
         const key = `agent-${agent.agentId}`;
-        if (discoveredAgents[key]) continue;
+        const previous = discoveredAgents[key];
+        if (previous && !nhi?.due(previous)) continue;
         try {
             const metadata = await getAgentMetadata(agent.agentId);
             if (!metadata) continue;
-            let agentTags = await fetchTagsCached(`agent-${agent.agentId}`, () => getBedrockAgentTags(agent.agentId));
-            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId);
+            let agentTags = nhi ? await getBedrockAgentTags(agent.agentId) : await fetchTagsCached(`agent-${agent.agentId}`, () => getBedrockAgentTags(agent.agentId));
+            agentTags = await addAgentRoleAndPermissions(agentTags, agent.agentId, nhi && metadata.agentResourceRoleArn);
             const arn = metadata.agentArn || `arn:aws:bedrock:${AWS_REGION}:${AWS_ACCOUNT_ID}:agent/${agent.agentId}`;
-            messages.push(buildAgentMessage({ ...metadata, resourceType: 'AGENT', arn, agentTags, harnessTags: {} }, false));
+            const message = buildAgentMessage({ ...metadata, resourceType: 'AGENT', arn, agentTags, harnessTags: {} }, false);
+            messages.push(message);
             // The execution role is persisted with the agent so the role map can be
             // rebuilt from the manifest instead of re-querying every agent each run —
             // and so "which role belongs to which agent" is answerable from the
@@ -270,8 +272,14 @@ async function discoverAllNewAgents(discoveredAgents, timeLeft) {
                 roleName: metadata.agentResourceRoleArn ? extractRoleNameFromArn(metadata.agentResourceRoleArn) : '',
                 discoveredAt: new Date().toISOString()
             };
+            if (previous) Object.assign(discoveredAgents[key], { discoveredAt: previous.discoveredAt, nhiKeys: previous.nhiKeys });
+            if (nhi) await nhi.enrich(message, discoveredAgents[key], metadata, arn, agentTags);
 
             // Build role mapping for log processing
+            if (previous?.roleName) {
+                const mapped = roleToResourcesMap[previous.roleName] || [];
+                roleToResourcesMap[previous.roleName] = mapped.filter(r => r.agentId !== agent.agentId);
+            }
             if (metadata.agentResourceRoleArn) {
                 const roleName = extractRoleNameFromArn(metadata.agentResourceRoleArn);
                 if (roleName) {

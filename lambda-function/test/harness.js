@@ -54,7 +54,7 @@ function load(state, env = {}) {
         BEDROCK_AWS_REGION: 'us-east-1', AWS_ACCOUNT_ID: '1',
         // Cleared every load: process.env persists, so a value tuned by one scenario
         // would silently leak into the next.
-        SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
+        ENABLE_NHI: '', SEND_BATCH_SIZE: '', MAX_TRACE_BYTES: '', RUN_BUDGET_MS: '', S3_BUDGET_SHARE: '',
         SCHEDULE_INTERVAL_MS: '', INGEST_SERVICE_AGENT_TRAFFIC: '',
         LOOKBACK_DAYS: '', MAX_CATCHUP_DAYS: '', SEND_CONCURRENCY: '', FILE_CONCURRENCY: '',
         DEPLOYMENT_MODE: '', BEDROCK_LOGGING_MODE: '', BEDROCK_BUCKET_BASE_NAME: '', ...env
@@ -185,7 +185,8 @@ function load(state, env = {}) {
     require.cache[configPath].exports = {
         ...real, ...(state.recoveryTarget && { CODE_VERSION: 'v4.7', RECOVERY_TARGET: state.recoveryTarget }),
         s3Client, bedrockClient, bedrockAgentClient, bedrockAgentCoreControlClient: agentCoreClient,
-        cloudWatchLogsClient, iamClient
+        cloudWatchLogsClient, iamClient,
+        ...Object.fromEntries(['lambdaClient', 'secretsClient', 'trailClient'].map(name => [name, { async send() { return {}; } }]))
     };
 
     state.inFlight = 0;
